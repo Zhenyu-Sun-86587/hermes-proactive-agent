@@ -86,3 +86,11 @@ hermes plugins validate ./proactive-agent
 测试中的原生 B 会话使用临时 Profile 和回环 HTTP 模型服务。安装 Hermes 的 Telegram 扩展后，同一命令还会通过回环 Bot API 测试实际发送与 A 会话镜像。
 
 固定间隔基线通过 `hermes -p default proactive configure --mode heartbeat` 开启。恢复压力调度使用 `--mode pressure`。比较两个模式时使用独立但初始状态相同的配对数据，保持模型、工具、来源、预算和观察时长一致。可用 `runs`、`events` 与用户实际采纳结果评估空转、交办响应时间、Token 消耗和打扰次数。
+
+## 文档与实测报告
+
+* [设计规范 V0.5](docs/design-v0.5.md) — 个人 Agent 主动性系统的三层架构、压力动力学与系统不变量
+* [Hermes 插件开发指南](docs/hermes-plugin-guide.md) — 基于 `hermes-agent` 源码整理的插件 API、Hook、存储与多 Profile 规范
+* [真实联调报告 · Phase 1](docs/live-test-report-phase1.md) — 官方 `deepseek-flash` 发布研究、48.5h 动力学、结构化内务、硬边界与 `pressure` vs `heartbeat` 同预算对照
+* [真实联调报告 · Phase 2](docs/live-test-report-phase2.md) — 开放探索与 Ideas 闭环、关怀 Live 投递与 Profile A 回复衔接、满槽共振与僵尸责任、自然语言控制与强杀恢复、12k/15k 小预算冷启动实测
+
