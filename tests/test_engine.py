@@ -1,0 +1,302 @@
+from dataclasses import replace
+
+import pytest
+
+from proactive_agent.engine import DAY, HALF_LIFE, HOUR, Engine, Policy, hazard
+from proactive_agent.rss import parse_feed, poll
+from proactive_agent.store import Store
+
+
+@pytest.fixture
+def engine(tmp_path):
+    with Store(tmp_path) as store:
+        yield Engine(store, Policy(quiet_start=0, quiet_end=0), now=0)
+
+
+def full(e, item_id=None):
+    if item_id is None:
+        e.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+    else:
+        e.db.execute("UPDATE items SET tonic=100 WHERE id=?", (item_id,))
+
+
+def feed_entry(key, text):
+    return (key, text, "", "")
+
+
+def test_continuous_hazard_interval_and_top_three():
+    assert hazard([45], DAY) == 0
+    assert hazard([100], 0) == 1
+    assert hazard([80, 60, 40], 1) == 1
+    p = hazard([68, 30, 21], 60)
+    assert p == hazard([68, 30, 21] + [20] * 100, 60)
+    assert 1 - (1 - p) ** 10 == pytest.approx(hazard([68, 30, 21], 600))
+
+
+def test_deadline_acceleration_and_exploration_saturation(engine):
+    e = engine
+    far = e.store.create_item("future", is_user_responsibility=True, deadline=4*DAY, now=0)
+    near = e.store.create_item("today", is_user_responsibility=True, deadline=8*HOUR, now=0)
+    open_id = e.store.create_item("explore", now=0)
+    e.tick(HOUR, draw=1)
+    first = e.store.item(near)["tonic"]
+    assert first > e.store.item(far)["tonic"] > e.store.item(open_id)["tonic"]
+    e.tick(2*HOUR, draw=1)
+    assert e.store.item(near)["tonic"] - first > first
+    e.tick(60 * DAY, draw=1)
+    assert 60 < e.store.item(open_id)["tonic"] <= 65
+
+
+def test_explicit_anchors_resonance_and_chat_reset(engine):
+    e = engine
+    a = e.store.create_item("unrelated title", keywords=["solar"], now=0)
+    b = e.store.create_item("second", tags=["SOLAR"], now=0)
+    c = e.store.create_item("solar", now=0)
+    e.db.execute("UPDATE motives SET tonic=80 WHERE name='care'")
+    e.chat("Solar arrays", now=100)
+    assert e.store.item(a)["phasic"] == e.store.item(b)["phasic"] == 15
+    assert e.store.item(c)["phasic"] == e.snapshot(100)["pressure"]["care"]["total"] == 0
+    e.tick(100+HALF_LIFE, draw=1)
+    assert e.store.item(a)["phasic"] == pytest.approx(7.5)
+
+
+def test_rss_baseline_and_pulse_and_high_signal_merge(engine):
+    e = engine
+    regular, high = "hacker-news", "hermes-releases"
+    for source in (regular, high):
+        e.ingest(source, [feed_entry("old", "baseline")], 0)
+    new = [feed_entry("old", "baseline"), feed_entry("new", "today")]
+    e.ingest(regular, new, 1)
+    e.ingest(regular, new, 1)
+    assert e.snapshot(1)["pressure"]["curiosity"]["phasic"] == 20
+    assert e.tick(1, draw=1) is None
+    item = e.store.create_item("release", rss_sources=[high], now=1)
+    due = 2*HOUR + 2
+    e.schedule(due, "review", item, now=1)
+    e.ingest(high, new, due)
+    run = e.tick(due, draw=1)
+    assert f"timer:{item}:review" in run.reasons and f"rss:{high}" in run.reasons
+    assert e.entries("today")[0]["entry_id"] == "new"
+    assert e.tick(due) is None
+    e.finish(run.id, {str(item): "momentum"}, due)
+    assert e.store.item(item)["tonic"] == 65
+    e.ingest(high, new + [feed_entry("third", "third")], due + 1)
+    assert e.tick(due + 1) is None
+    assert e.tick(due + 2*HOUR).reasons[0] == f"rss:{high}"
+
+
+def test_parse_atom_and_rss_and_record_fetch_failures(engine):
+    assert list(parse_feed(b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>1</id><title>T</title>'
+                           b'<link href="L"/></entry></feed>')) == [("1", "T", "L", "")]
+    assert list(parse_feed(b'<rss><channel><item><link>L</link><title>T</title></item></channel></rss>')) == [("L","T","L","")]
+    calls = []
+    def fetch(url):
+        calls.append(url)
+        raise TimeoutError("feed unavailable")
+    poll(engine, now=0, fetch_feed=fetch)
+    poll(engine, now=60, fetch_feed=fetch)
+    assert len(calls) == 2
+    assert [r["kind"] for r in engine.store.events_since(-1)].count("rss.failure") == 2
+    engine.store.control("pause", now=100)
+    poll(engine, now=HOUR, fetch_feed=fetch)
+    assert len(calls) == 2
+
+
+def test_report_reserve_and_request_inflight_at_pause(engine):
+    e = Engine(engine.store, replace(engine.policy, cycle_tokens=100, run_tokens=100, reserve_tokens=20), now=0)
+    full(e)
+    run = e.tick(1)
+    assert run.limit == 80
+    with pytest.raises(ValueError):
+        e.reserve(run.id, 81, 1)
+    e.reserve(run.id, 80, 1)
+    assert e.remaining(run.id, 1) == 0
+    assert e.is_current(run.id, 1)
+    e.store.control("pause", now=2)
+    assert not e.is_current(run.id, 2)
+    e.settle(run.id, 80, 80, 0.01, now=2)
+    e.finish(run.id, {}, 2)
+    e.store.control("resume", now=3)
+    assert e.tick(3*HOUR) is None
+    b = e.snapshot(3*HOUR)["budget"]
+    assert b["pacing"] < 1 and b["spent"] == 80
+    housekeeping = e.tick(3*HOUR, housekeeping_due=True)
+    assert housekeeping.track == "housekeeping" and housekeeping.limit == 20
+    e.reserve(housekeeping.id, 20, 3*HOUR)
+    e.settle(housekeeping.id, 20, 20, now=3*HOUR)
+    e.finish(housekeeping.id, {}, 3*HOUR)
+    assert e.tick(6*HOUR, housekeeping_due=True) is None
+    assert "period" in e.tick(DAY).reasons
+
+
+def test_lease_recovery_and_cancellation(engine):
+    e = engine
+    item = e.store.create_item("duty", is_user_responsibility=True, now=0)
+    full(e, item)
+    run = e.tick(1)
+    e.reserve(run.id, 200, 1)
+    e.restart(2)
+    assert not e.is_current(run.id, 2)
+    assert e.snapshot(2)["budget"]["spent"] == 200
+    assert e.store.item(item)["backoff"] == .5 and e.store.item(item)["tonic"] == 50
+    full(e, item)
+    run = e.tick(3*HOUR)
+    e.store.control("cancel", item, now=3*HOUR+1)
+    assert not e.is_current(run.id, 3*HOUR+1)
+    e.finish(run.id, {str(item): "momentum"}, 3*HOUR+1)
+    assert e.store.item(item)["goal"] == "cancelled" and e.store.item(item)["tonic"] == 100
+
+
+def test_four_discharge_labels_and_untouched(engine):
+    e = engine
+    ids = [e.store.create_item(str(i), is_user_responsibility=True, now=0) for i in range(5)]
+    e.db.execute("UPDATE items SET tonic=100,backoff=0.5")
+    run = e.tick(0)
+    e.finish(run.id, dict(zip(map(str, ids), ["satisfied", "momentum", "no_progress", "blocked"])), 0)
+    assert [(e.store.item(i)["tonic"], e.store.item(i)["backoff"]) for i in ids] == [
+        (0, 1), (65, .5), (50, .25), (0, .5), (100, .5)]
+    assert e.store.item(ids[3])["attention"] == "waiting"
+    assert len(e.store.status()["responsibilities"]) == 5
+
+
+def test_timer_invalidation_cooldown_restart_and_quiet(engine):
+    e = engine
+    item = e.store.create_item("thing", now=0)
+    with pytest.raises(ValueError):
+        e.schedule(1, "too soon", item, now=0)
+    at = 2*HOUR
+    e.schedule(at, "missed", item, now=0)
+    e.restart(at+1)
+    assert not e.snapshot(at+1)["timers"]
+    e.schedule(at*2+1, "revoked", item, now=at+1)
+    e.store.control("pause_item", item, now=at+2)
+    e.store.control("resume_item", item, now=at+3)
+    assert e.tick(at*2+1, draw=1) is None
+    e = Engine(e.store, replace(e.policy, quiet_start=22, quiet_end=8, max_messages=1), now=at)
+    full(e)
+    assert e.tick(5*HOUR).track == "foreground"
+    assert not e.can_send(5*HOUR)
+    assert e.can_send(8*HOUR)
+    e.mark_sent(8*HOUR)
+    assert not e.can_send(9*HOUR)
+    
+
+
+def test_hard_deadline_inside_refractory_only_once(engine):
+    e = engine
+    item = e.store.create_item("deadline", is_user_responsibility=True, deadline=HOUR, now=0)
+    full(e)
+    run = e.tick(1)
+    e.finish(run.id, {}, 1)
+    assert e.tick(HOUR-1) is None
+    run = e.tick(HOUR)
+    assert f"deadline:{item}" in run.reasons
+    e.finish(run.id, {}, HOUR)
+    assert e.tick(HOUR+1) is None
+
+
+def test_active_chat_and_urgent_responsibility_inhibit_exploration(engine):
+    e = engine
+    item = e.store.create_item("open research", now=0)
+    duty = e.store.create_item("urgent", is_user_responsibility=True, now=0)
+    e.tick(HOUR, draw=1)
+    initial_delta = e.store.item(item)["tonic"]
+    e.db.execute("UPDATE items SET tonic=90 WHERE id=?", (duty,))
+    curiosity = e.snapshot(HOUR)["pressure"]["curiosity"]["tonic"]
+    e.chat("unrelated", now=HOUR)
+    e.tick(HOUR+900, draw=1)
+    assert e.snapshot(HOUR+900)["pressure"]["curiosity"]["tonic"] == pytest.approx(curiosity)
+    e.tick(2*HOUR, draw=1)
+    assert e.store.item(item)["tonic"] - initial_delta < initial_delta * .5
+
+
+def test_scheduled_slots_and_deep_backoff(engine):
+    e = engine
+    item = e.store.create_item("probe", now=0)
+    for index in range(8):
+        e.schedule(3*HOUR+index, "review", item, now=0)
+    with pytest.raises(ValueError, match="eight"):
+        e.schedule(4*HOUR, "ninth", item, now=0)
+    e.db.execute("UPDATE items SET backoff=0.25 WHERE id=?", (item,))
+    assert e.tick(4*HOUR, draw=1) is None
+    assert not e.snapshot(4*HOUR)["timers"]
+
+
+def test_paused_time_does_not_replay_regular_feed_or_timers(engine):
+    e = engine
+    e.ingest("hermes-releases", [feed_entry("a", "before")], 0)
+    item = e.store.create_item("time", now=0)
+    e.schedule(2*HOUR, "during pause", item, now=0)
+    e.store.control("pause", now=1)
+    e.store.control("resume", now=3*HOUR)
+    e.ingest("hermes-releases", [feed_entry("b", "during pause")], 3*HOUR)
+    assert e.tick(3*HOUR, draw=1) is None
+    assert e.snapshot(3*HOUR)["pressure"]["curiosity"]["phasic"] == 0
+
+
+def test_fixed_heartbeat_fair_baseline(engine):
+    e = Engine(engine.store, replace(engine.policy, mode="heartbeat"), now=0)
+    e.ingest("hermes-releases", [feed_entry("a", "first")], 0)
+    e.ingest("hermes-releases", [feed_entry("b", "new")], HOUR)
+    full(e)
+    assert e.tick(HOUR) is None
+    run = e.tick(2*HOUR)
+    assert "heartbeat" in run.reasons and "rss:hermes-releases" in run.reasons
+    e.finish(run.id, {}, 2*HOUR)
+    assert e.tick(2*HOUR + 1) is None
+
+
+def test_resume_while_daemon_off_skips_missed_period_and_ages_old_evidence(engine):
+    e = engine
+    item = e.store.create_item("Weather", keywords=["wind"], now=0)
+    e.chat("wind", now=100)
+    e.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+    e.store.control("pause", now=101)
+    assert e.tick(DAY) is None
+    e.chat("wind", now=2*DAY-2)
+    assert e.store.item(item)["phasic"] == 12   # No new topic pulse while paused.
+    e.store.control("resume", now=2*DAY-1)
+    e.restart(2*DAY-0.5)
+    assert e.tick(2*DAY-0.5, draw=1) is None
+    assert e.snapshot()["pressure"]["care"]["total"] == 0
+    assert e.store.item(item)["phasic"] < .001
+    assert e.tick(2*DAY, draw=1).reasons == ["period"]
+
+
+def test_restart_keeps_received_release_for_end_of_cooldown(engine):
+    e = engine
+    high = "hermes-releases"
+    e.ingest(high, [feed_entry("first", "baseline")], 1)
+    full(e)
+    wake = e.tick(2)
+    e.finish(wake.id, {"care": "satisfied"}, 2)
+    e.ingest(high, [feed_entry("second", "release")], 3)
+    assert e.tick(4, draw=1) is None
+    e.restart(5)
+    assert e.tick(2*HOUR+2, draw=1).reasons == ["rss:hermes-releases"]
+
+
+def test_external_ticks_skip_downtime_and_keep_the_current_due_review(engine):
+    e = engine
+    item = e.store.create_item("review", now=0)
+    e.schedule(3*HOUR, "stale", item, now=0)
+    e.schedule(6*HOUR-20, "current", item, now=0)
+    e.restart(6*HOUR, tick_seconds=60)
+    run = e.tick(6*HOUR, draw=1)
+    assert run.reasons == [f"timer:{item}:current"]
+    e.finish(run.id, {}, 6*HOUR)
+    e.schedule(8*HOUR, "on schedule", item, now=6*HOUR)
+    e.tick(8*HOUR-60, draw=1)
+    e.restart(8*HOUR+5, tick_seconds=60)
+    assert e.tick(8*HOUR+5, draw=1).reasons == [f"timer:{item}:on schedule"]
+
+
+def test_scheduler_recovers_already_issued_labels_without_penalizing_work(engine):
+    full(engine)
+    run = engine.tick(1)
+    key = "release:" + run.id
+    engine.store.set(key, {"care": "satisfied"})
+    engine.restart(2, tick_seconds=60)
+    assert engine.store.get(key) is None
+    assert engine.snapshot(2)["pressure"]["care"]["total"] == 0
+    assert engine.snapshot(2)["pressure"]["care"]["backoff"] == 1

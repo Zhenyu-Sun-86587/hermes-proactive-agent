@@ -1,0 +1,516 @@
+"""The zero-token scheduler. All three inputs share a single admission transaction."""
+
+import json
+import math
+import random
+from dataclasses import dataclass
+from datetime import datetime
+from time import time
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from .rss import SOURCES
+
+
+HOUR = 3600
+DAY = 24 * HOUR
+LEASE = 30 * 60
+HALF_LIFE = 3 * HOUR
+LABELS = {"satisfied", "momentum", "no_progress", "blocked"}
+MOTIVES = ("curiosity", "care")
+
+
+@dataclass(frozen=True)
+class Policy:
+    cycle_tokens: int = 100000
+    run_tokens: int = 35000
+    reserve_tokens: int = 8000
+    refractory_seconds: int = 2 * HOUR
+    quiet_start: int = 22
+    quiet_end: int = 8
+    timezone: str = "UTC"
+    max_messages: int = 3
+    mode: str = "pressure"
+
+    def __post_init__(self):
+        if not 0 <= self.reserve_tokens <= self.cycle_tokens or self.run_tokens <= 0:
+            raise ValueError("Invalid cycle, reserve or per-run budget")
+        if self.refractory_seconds <= 0 or self.max_messages < 0:
+            raise ValueError("Invalid refractory period or message limit")
+        if not (0 <= self.quiet_start < 24 and 0 <= self.quiet_end < 24):
+            raise ValueError("Quiet hours must be between 0 and 23")
+        ZoneInfo(self.timezone)
+        if self.mode not in ("pressure", "heartbeat"):
+            raise ValueError("Unknown scheduler mode")
+
+
+@dataclass(frozen=True)
+class Run:
+    id: str
+    track: str
+    reasons: list
+    targets: list
+    limit: int
+    since: float
+    epoch: int
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS motives(
+ name TEXT PRIMARY KEY, tonic REAL NOT NULL DEFAULT 0, phasic REAL NOT NULL DEFAULT 0,
+ backoff REAL NOT NULL DEFAULT 1, waiting INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS timers(
+ id INTEGER PRIMARY KEY, at_time REAL NOT NULL, purpose TEXT NOT NULL,
+ item_id INTEGER NOT NULL REFERENCES items(id), revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS runs(
+ id TEXT PRIMARY KEY, track TEXT NOT NULL, started REAL NOT NULL, epoch INTEGER NOT NULL,
+ cycle INTEGER NOT NULL, token_limit INTEGER NOT NULL, spent INTEGER NOT NULL DEFAULT 0,
+ reserved INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0,
+ targets TEXT NOT NULL, members TEXT NOT NULL, ended REAL);
+CREATE UNIQUE INDEX IF NOT EXISTS one_run ON runs((1)) WHERE ended IS NULL;
+CREATE INDEX IF NOT EXISTS runs_cycle ON runs(cycle);
+CREATE TABLE IF NOT EXISTS run_sessions(
+ run_id TEXT PRIMARY KEY REFERENCES runs(id), session_id TEXT NOT NULL UNIQUE, task_id TEXT);
+CREATE INDEX IF NOT EXISTS run_session_task ON run_sessions(task_id);
+CREATE TABLE IF NOT EXISTS api_attempts(
+ id INTEGER PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(id),request_id TEXT NOT NULL,
+ bound INTEGER NOT NULL,settled INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS feeds(
+ name TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, baseline INTEGER NOT NULL DEFAULT 0,
+ last_poll REAL, observed REAL, pending INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS feed_entries(
+ source TEXT NOT NULL REFERENCES feeds(name), entry_id TEXT NOT NULL, title TEXT NOT NULL,
+ link TEXT NOT NULL, summary TEXT NOT NULL, seen_at REAL NOT NULL,
+ PRIMARY KEY(source,entry_id));
+CREATE TABLE IF NOT EXISTS deliveries(at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS deliveries_at ON deliveries(at);
+"""
+
+
+def timestamp(now):
+    return time() if now is None else now
+
+
+def hazard(scores, seconds):
+    """Probability integrated over a heartbeat interval at the observed pressure."""
+    top = sorted(scores, reverse=True)[:3]
+    score = sum(p * weight for p, weight in zip(top, (1, 0.5, 0.25)))
+    if max(top, default=0) >= 100 or score >= 120:
+        return 1.0
+    if score <= 50:
+        return 0.0
+    rate_per_hour = 2 * ((score - 50) / 70) ** 2
+    return -math.expm1(-rate_per_hour * seconds / HOUR)
+
+
+class Engine:
+    def __init__(self, store, policy=Policy(), now=None):
+        self.store = store
+        self.db = store.db
+        self.policy = policy
+        now = timestamp(now)
+        self.db.executescript(_SCHEMA)
+        with store.transaction():
+            self.db.executemany("INSERT OR IGNORE INTO motives(name) VALUES(?)", [(n,) for n in MOTIVES])
+            self.db.executemany("INSERT OR IGNORE INTO feeds(name) VALUES(?)", [(n,) for n in SOURCES])
+            if store.get("origin") is None:
+                store.set("origin", now)
+                store.set("pressure_at", now)
+                store.set("tick_at", now)
+                store.set("maintenance_cycle", 0)
+
+    def _cycle(self, now):
+        return int((now - self.store.get("origin")) // DAY)
+
+    def _budget(self, now):
+        row = self.db.execute(
+            "SELECT coalesce(sum(spent),0),coalesce(sum(CASE WHEN track='housekeeping' THEN spent END),0)"
+            " FROM runs WHERE cycle=?", (self._cycle(now),)
+        ).fetchone()
+        spent, housekeeping = row
+        p = self.policy
+        elapsed = ((now - self.store.get("origin")) % DAY) / DAY
+        pacing = min(1.0, max(0.1, elapsed * p.cycle_tokens / spent)) if spent else 1.0
+        return dict(cycle_tokens=p.cycle_tokens, spent=spent, reserve_tokens=p.reserve_tokens,
+                    run_tokens=p.run_tokens, pacing=pacing, reserved_for_housekeeping=max(0, p.reserve_tokens - housekeeping))
+
+    def _allowance(self, track, now):
+        b = self._budget(now)
+        reserve = b["reserved_for_housekeeping"] if track == "foreground" else 0
+        return max(0, min(b["run_tokens"], b["cycle_tokens"] - b["spent"] - reserve))
+
+    def _quiet(self, now):
+        hour = datetime.fromtimestamp(now, ZoneInfo(self.policy.timezone)).hour
+        start, end = self.policy.quiet_start, self.policy.quiet_end
+        return start <= hour < end if start <= end else hour >= start or hour < end
+
+    def can_send(self, now=None):
+        now = timestamp(now)
+        count = self.db.execute("SELECT count(*) FROM deliveries WHERE at>?", (now - DAY,)).fetchone()[0]
+        return not self.store.get("paused", False) and not self._quiet(now) and count < self.policy.max_messages
+
+    def mark_sent(self, now=None):
+        self.db.execute("INSERT INTO deliveries VALUES(?)", (timestamp(now),))
+
+    def _active(self):
+        return self.db.execute("SELECT * FROM items WHERE goal='open' AND attention='active' ORDER BY id").fetchall()
+
+    def _pressure(self):
+        members = [(str(r["id"]), r) for r in self._active()]
+        members.extend((r["name"], r) for r in self.db.execute("SELECT * FROM motives WHERE waiting=0"))
+        return {
+            key: dict(tonic=r["tonic"], phasic=r["phasic"], backoff=r["backoff"],
+                      total=min(100.0, r["tonic"] + r["phasic"]))
+            for key, r in members
+        }
+
+    def _advance(self, now):
+        previous = self.store.get("pressure_at")
+        if now <= previous:
+            return
+        self.store.set("pressure_at", now)
+        if self.policy.mode == "heartbeat":
+            return
+        # Evidence ages in wall time, including pauses and time outside the active pool.
+        decay = 2 ** (-(now - previous) / HALF_LIFE)
+        self.db.execute("UPDATE items SET phasic=phasic*? WHERE goal='open' AND phasic>0", (decay,))
+        self.db.execute("UPDATE motives SET phasic=phasic*? WHERE phasic>0", (decay,))
+        start = max(previous, self.store.get("resumed_at", 0))
+        items = self._active()
+        pace = self._budget(now)["pacing"]
+        urgent = any(r["is_user_responsibility"] and r["tonic"] + r["phasic"] >= 85 for r in items)
+        exploratory = 0.35 if urgent else 1.0
+        for r in items:
+            begin = max(start, r["updated_at"])
+            dt = max(0, now - begin)
+            k = pace * r["backoff"]
+            if r["is_user_responsibility"]:
+                growth = 4.0 * dt / HOUR
+                deadline = r["deadline"]
+                if deadline is not None:
+                    # Integral of a rising rate as the deadline approaches.
+                    def proximity(at):
+                        return math.exp(-max(deadline - at, 0) / (8 * HOUR))
+                    growth += 65 * (proximity(now) - proximity(begin))
+                tonic = min(100.0, r["tonic"] + k * growth)
+            else:
+                tonic = 65 + (r["tonic"] - 65) * math.exp(-k * exploratory * dt / (20 * HOUR))
+            self.db.execute("UPDATE items SET tonic=? WHERE id=?", (tonic, r["id"]))
+
+        last_chat = self.store.get("last_chat", self.store.get("origin"))
+        for r in self.db.execute("SELECT * FROM motives WHERE waiting=0").fetchall():
+            k = pace * r["backoff"]
+            if r["name"] == "care":
+                idle = max(0, now - max(start, last_chat + 8 * HOUR))
+                tonic = min(100.0, r["tonic"] + k * idle / HOUR)
+            else:
+                undisturbed = max(0, now - max(start, last_chat + 15 * 60))
+                tonic = 65 + (r["tonic"] - 65) * math.exp(-k * exploratory * undisturbed / (24 * HOUR))
+            self.db.execute("UPDATE motives SET tonic=? WHERE name=?", (tonic, r["name"]))
+
+    def _pulse(self, text, source, amount, now):
+        matched = []
+        folded = text.casefold()
+        for r in self.db.execute("SELECT * FROM items WHERE goal='open' AND attention != 'paused' "
+                                 "ORDER BY is_user_responsibility DESC,id").fetchall():
+            keywords = json.loads(r["keywords"]) + json.loads(r["tags"])
+            if source not in json.loads(r["rss_sources"]) and not any(k in folded for k in keywords if k):
+                continue
+            if r["attention"] == "active" or self.store.activate(r["id"], now):
+                matched.append(r["id"])
+        if self.policy.mode == "heartbeat":
+            return
+        pulse = amount * (1.25 if len(matched) > 1 else 1)
+        for item_id in matched:
+            self.db.execute("UPDATE items SET phasic=min(100,phasic+?*backoff) WHERE id=? AND attention='active'", (pulse, item_id))
+        if source and not matched:
+            self.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 WHERE name='curiosity'", (amount,))
+
+    def chat(self, text, now=None):
+        now = timestamp(now)
+        with self.store.transaction():
+            paused = self.store.get("paused", False)
+            if not paused:
+                self._advance(now)
+            self.db.execute("UPDATE motives SET tonic=0,phasic=0,backoff=1,waiting=0 WHERE name='care'")
+            self.store.set("last_chat", now)
+            if not paused:
+                self._pulse(text, None, 12.0, now)
+
+    def toggle_source(self, name, enabled):
+        if name not in SOURCES:
+            raise ValueError("Unknown built-in feed")
+        self.db.execute("UPDATE feeds SET enabled=?,pending=0,baseline=0,last_poll=NULL WHERE name=? AND enabled!=?",
+                        (int(enabled), name, int(enabled)))
+
+    def ingest(self, name, entries, now=None, epoch=None):
+        source = SOURCES[name]
+        now = timestamp(now)
+        with self.store.transaction():
+            feed = self.db.execute("SELECT * FROM feeds WHERE name=?", (name,)).fetchone()
+            if self.store.get("paused", False) or not feed["enabled"]:
+                return
+            if epoch is not None and epoch != self.store.get("generation", 0):
+                return
+            self._advance(now)
+            baseline = feed["baseline"] and feed["observed"] >= self.store.get("resumed_at", 0)
+            new = 0
+            for entry_id, title, link, summary in entries:
+                if not entry_id:
+                    continue
+                inserted = self.db.execute(
+                    "INSERT OR IGNORE INTO feed_entries VALUES(?,?,?,?,?,?)",
+                    (name, entry_id, title[:512], link[:2048], summary[:2048], now)
+                ).rowcount
+                if inserted:
+                    new += 1
+                    if baseline:
+                        self._pulse(title + " " + summary[:2048], name, 20.0, now)
+            pending = bool(baseline and (feed["pending"] or (new and source.high)))
+            self.db.execute("UPDATE feeds SET baseline=1,observed=?,pending=? WHERE name=?",
+                            (now, int(pending), name))
+            if new or not baseline:
+                self.store.log("rss.update" if baseline else "rss.baseline", {"source": name, "entries": new}, now)
+
+    def entries(self, query="", limit=12):
+        rows = self.db.execute(
+            "SELECT e.* FROM feed_entries e JOIN feeds f ON f.name=e.source WHERE f.enabled=1 "
+            "AND (instr(lower(e.title),lower(?)) OR instr(lower(e.source),lower(?)) OR instr(lower(e.summary),lower(?))) "
+            "ORDER BY seen_at DESC, e.rowid DESC LIMIT ?", (query, query, query, min(max(1, limit), 30))
+        )
+        return [dict(r) for r in rows]
+
+    def schedule(self, at_time, purpose, item_id, now=None):
+        now = timestamp(now)
+        with self.store.transaction():
+            if at_time < now + self.policy.refractory_seconds or not math.isfinite(at_time):
+                raise ValueError("Review time is inside the minimum scheduling interval")
+            r = self.db.execute("SELECT goal,attention,backoff,revision FROM items WHERE id=?", (item_id,)).fetchone()
+            if not r or r["goal"] != "open" or r["attention"] == "paused" or r["backoff"] <= 0.25:
+                raise ValueError("Item cannot receive a scheduled review")
+            self._prune_timers()
+            if self.db.execute("SELECT count(*) FROM timers").fetchone()[0] >= 8:
+                raise ValueError("All eight review slots are occupied")
+            if self.store.get("paused", False) or not purpose.strip():
+                raise ValueError("A review requires an active system and a purpose")
+            cursor = self.db.execute("INSERT INTO timers(at_time,purpose,item_id,revision) VALUES(?,?,?,?)",
+                                     (at_time, purpose[:512], item_id, r["revision"]))
+            self.store.log("timer.scheduled", {"item": item_id, "at": at_time, "purpose": purpose[:512]}, now)
+            return cursor.lastrowid
+
+    def _prune_timers(self):
+        self.db.execute("DELETE FROM timers WHERE NOT EXISTS (SELECT 1 FROM items i WHERE "
+                        "i.id=timers.item_id AND i.goal='open' AND i.attention!='paused' AND i.backoff>0.25 "
+                        "AND i.revision=timers.revision)")
+
+    def snapshot(self, now=None):
+        now = timestamp(now)
+        run = self.db.execute("SELECT id FROM runs WHERE ended IS NULL").fetchone()
+        return dict(paused=self.store.get("paused", False), pressure=self._pressure(), budget=self._budget(now),
+                    sources={r[0]: bool(r[1]) for r in self.db.execute("SELECT name,enabled FROM feeds")},
+                    timers=[dict(r) for r in self.db.execute("SELECT * FROM timers ORDER BY at_time")],
+                    running=run[0] if run else None)
+
+    def _running(self):
+        return self.db.execute("SELECT * FROM runs WHERE ended IS NULL").fetchone()
+
+    def _current(self, run, now):
+        return (run is not None and run["ended"] is None
+                and run["epoch"] == self.store.get("generation", 0)
+                and not self.store.get("paused", False)
+                and run["cycle"] == self._cycle(now) and now - run["started"] < LEASE)
+
+    def is_current(self, run_id, now=None):
+        run = self._running()
+        return bool(run and run["id"] == run_id and self._current(run, timestamp(now)))
+
+    def remaining(self, run_id, now=None):
+        now = timestamp(now)
+        run = self._running()
+        if not run or run["id"] != run_id or not self._current(run, now):
+            return 0
+        return max(0, min(run["token_limit"] - run["spent"], self._allowance(run["track"], now)))
+
+    def reserve(self, run_id, bound, now=None):
+        with self.store.transaction():
+            if not 0 < bound <= self.remaining(run_id, now):
+                raise ValueError("Run stopped, expired, or has insufficient token budget")
+            self.db.execute("UPDATE runs SET spent=spent+?,reserved=reserved+? WHERE id=?", (bound, bound, run_id))
+
+    def settle(self, run_id, bound, tokens, cost=0, now=None):
+        """A returned invoice belongs to the admitted run even after pause or rollover."""
+        with self.store.transaction():
+            if tokens < 0 or bound <= 0:
+                raise ValueError("Invalid token invoice")
+            updated = self.db.execute(
+                "UPDATE runs SET spent=spent-?+?,reserved=reserved-?,cost=cost+coalesce(?,0) WHERE id=? AND reserved>=?",
+                (bound, tokens, bound, cost, run_id, bound),
+            ).rowcount
+            if not updated:
+                raise ValueError("No corresponding request reservation")
+            self.store.log("usage", {"run": run_id, "tokens": tokens, "cost": cost}, timestamp(now))
+
+    def account(self, run_id, tokens, cost=0, now=None):
+        if tokens < 0:
+            raise ValueError("Invalid token invoice")
+        with self.store.transaction():
+            updated = self.db.execute("UPDATE runs SET spent=spent+?,cost=cost+coalesce(?,0) WHERE id=?", (tokens, cost, run_id)).rowcount
+            if not updated:
+                raise ValueError("Unknown run")
+            self.store.log("usage", {"run": run_id, "tokens": tokens, "cost": cost}, timestamp(now))
+
+    def _discharge(self, key, label):
+        if key in MOTIVES:
+            table, predicate = "motives", "name=? AND waiting=0"
+        else:
+            table, predicate = "items", "id=? AND attention='active' AND goal='open'"
+        if label == "satisfied":
+            change = "tonic=0,phasic=0,backoff=1"
+        elif label == "momentum":
+            change = "tonic=65,phasic=0"
+        elif label == "no_progress":
+            change = "tonic=min(100,tonic+phasic)/2,phasic=0,backoff=backoff/2"
+        else:
+            change = "tonic=0,phasic=0," + ("waiting=1" if key in MOTIVES else "attention='waiting'")
+        self.db.execute(f"UPDATE {table} SET {change} WHERE {predicate}", (key,))
+
+    def _finish(self, run, labels, now):
+        valid = run["epoch"] == self.store.get("generation", 0) and not self.store.get("paused", False)
+        if valid and run["track"] == "foreground":
+            members = json.loads(run["members"])
+            if labels is None:
+                labels_used = {key: "no_progress" for key in json.loads(run["targets"])}
+            else:
+                labels_used = labels
+            for key, label in labels_used.items():
+                if key not in members or label not in LABELS:
+                    raise ValueError(f"Unknown pressure member or release label: {key} {label}")
+                self._discharge(key, label)
+        self.db.execute("UPDATE runs SET ended=? WHERE id=?", (now, run["id"]))
+        self.store.log("run.finished", {"run": run["id"], "interrupted": labels is None, "valid": valid,
+                                        "labels": labels, "tokens": run["spent"], "unsettled": run["reserved"]}, now)
+
+    def finish(self, run_id, labels, now=None):
+        with self.store.transaction():
+            run = self._running()
+            if run and run["id"] == run_id:
+                self._finish(run, labels, timestamp(now))
+
+    def _discard_paused_events(self):
+        resumed = self.store.get("resumed_at", 0)
+        if resumed > self.store.get("tick_at"):
+            self.db.execute("DELETE FROM timers WHERE at_time<=?", (resumed,))
+            self.db.execute("UPDATE feeds SET pending=0 WHERE observed<?", (resumed,))
+            self.store.set("maintenance_cycle", self._cycle(resumed))
+
+    def _recover_run(self, run, now):
+        key = "release:" + run["id"]
+        self._finish(run, self.store.get(key), now)
+        self.db.execute("DELETE FROM state WHERE key=?", (key,))
+
+    def restart(self, now=None, *, tick_seconds=None):
+        """Recover after taking the process lock. Regular single ticks keep their due timers."""
+        now = timestamp(now)
+        with self.store.transaction():
+            run = self._running()
+            if run:
+                self._recover_run(run, now)
+            if tick_seconds is not None and now - self.store.get("tick_at") <= 2 * tick_seconds:
+                return
+            # On a missed stretch of external ticks, evaluate only the current heartbeat window.
+            cutoff = now if tick_seconds is None else now - tick_seconds
+            self.db.execute("DELETE FROM timers WHERE at_time<=?", (cutoff,))
+            self._discard_paused_events()
+            self.store.set("tick_at", cutoff)
+
+    def _admit(self, track, reasons, targets, now, limit):
+        since = self.store.get("last_wake", 0)
+        run = Run(uuid4().hex, track, reasons, targets, limit, since, self.store.get("generation", 0))
+        pressure = self._pressure()
+        self.db.execute(
+            "INSERT INTO runs(id,track,started,epoch,cycle,token_limit,targets,members) VALUES(?,?,?,?,?,?,?,?)",
+            (run.id, track, now, run.epoch, self._cycle(now), limit, json.dumps(targets), json.dumps(list(pressure)))
+        )
+        self.store.log("run.started", {"run": run.id, "track": track, "reasons": reasons, "targets": targets,
+                                       "pressure": pressure, "limit": limit}, now)
+        return run
+
+    def tick(self, now=None, housekeeping_due=False, draw=None):
+        now = timestamp(now)
+        with self.store.transaction():
+            if self.store.get("paused", False):
+                return None
+            current = self._running()
+            if current:
+                if now - current["started"] < LEASE:
+                    return None
+                self._recover_run(current, now)
+
+            previous = self.store.get("tick_at")
+            resumed = self.store.get("resumed_at", 0)
+            self._discard_paused_events()
+            dt = max(0, now - max(resumed, previous))
+            self.store.set("tick_at", now)
+            self._advance(now)
+            cycle = self._cycle(now)
+            period_due = cycle > self.store.get("maintenance_cycle")
+            last_housekeeping = self.store.get("last_housekeeping")
+            notes_due = housekeeping_due and (last_housekeeping is None or now - last_housekeeping >= self.policy.refractory_seconds)
+            if period_due or notes_due:
+                limit = self._allowance("housekeeping", now)
+                if limit:
+                    self.store.set("maintenance_cycle", cycle)
+                    self.store.set("last_housekeeping", now)
+                    reasons = (["period"] if period_due else []) + (["notes"] if notes_due else [])
+                    return self._admit("housekeeping", reasons, [], now, limit)
+
+            # Invalidated timers release their slots even in quiet hours or during cooldown.
+            self._prune_timers()
+            limit = self._allowance("foreground", now)
+            if not limit:
+                return None
+            last = self.store.get("last_wake")
+            deadlines = [str(r["id"]) for r in self._active() if r["is_user_responsibility"]
+                         and r["deadline"] is not None and r["deadline"] <= now
+                         and r["deadline"] > max(resumed, last if last is not None else self.store.get("origin") - 1)]
+            cooling = last is not None and now - last < self.policy.refractory_seconds
+            anchor = last if last is not None else self.store.get("origin")
+            if self.policy.mode == "heartbeat" and now - anchor < self.policy.refractory_seconds:
+                return None
+            if cooling and not deadlines:
+                return None
+            reasons = [f"deadline:{key}" for key in deadlines]
+            targets = list(deadlines)
+            due = self.db.execute("SELECT * FROM timers WHERE at_time<=? ORDER BY at_time,id", (now,)).fetchall()
+            feeds = self.db.execute("SELECT name FROM feeds WHERE enabled=1 AND pending=1 ORDER BY name").fetchall()
+            for timer in due:
+                # A full pool can retain the item on the responsibility list. Its timer
+                # still carries the explicitly requested review into the fresh context.
+                activated = self.store.activate(timer["item_id"], now)
+                reasons.append(f"timer:{timer['item_id']}:{timer['purpose']}")
+                if activated:
+                    targets.append(str(timer["item_id"]))
+            for feed in feeds:
+                reasons.append(f"rss:{feed['name']}")
+            scores = {key: r["total"] for key, r in self._pressure().items()}
+            ordered = sorted(scores, key=scores.get, reverse=True)
+            if self.policy.mode == "heartbeat":
+                fires = True
+                pressure_reason = "heartbeat"
+            else:
+                probability = hazard(scores.values(), dt)
+                fires = probability == 1 or (probability > 0 and (random.random() if draw is None else draw) < probability)
+                pressure_reason = "pressure"
+            if fires:
+                reasons.append(pressure_reason)
+                if ordered:
+                    targets.append(ordered[0])
+            if not reasons:
+                return None
+            if not targets and ordered:
+                targets.append(ordered[0])
+            self.db.execute("DELETE FROM timers WHERE at_time<=?", (now,))
+            self.db.execute("UPDATE feeds SET pending=0 WHERE pending=1")
+            run = self._admit("foreground", reasons, list(dict.fromkeys(targets)), now, limit)
+            self.store.set("last_wake", now)
+            return run

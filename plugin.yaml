@@ -1,0 +1,31 @@
+name: proactive-agent
+description: Profile-paired proactive research with a continuous pressure scheduler
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+provides_tools: [proactive_status, proactive_manage, proactive_work]
+provides_hooks: [pre_llm_call, post_gateway_admission, pre_tool_call, post_tool_call, post_api_request, pre_auxiliary_call, post_auxiliary_call]
+provides_middleware: [llm_execution]
+provides_commands: [proactive_agent]
+config_schema:
+  role:
+    type: str
+    choices: [user, autonomous]
+    default: user
+    description: Profile A user controls or Profile B scheduler
+  peer_profile:
+    type: str
+    default: default
+    description: On B, the name of the paired user profile
+  tick_seconds:
+    type: int
+    default: 60
+    description: Scheduler heartbeat interval in seconds
+  max_turns:
+    type: int
+    default: 8
+    description: Native maximum tool-calling iterations per foreground session
+  run_seconds:
+    type: int
+    default: 300
+    description: Native wall-clock budget for each Profile B chat
