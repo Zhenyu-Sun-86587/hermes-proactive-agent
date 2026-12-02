@@ -188,14 +188,15 @@ class Store:
             raise ValueError("item title required")
         signature = _anchors(_labels(values) for values in (keywords, tags, rss_sources))
         with self.transaction():
-            rows = self.db.execute("SELECT id,title,goal,attention,keywords,tags,rss_sources "
-                                   "FROM items ORDER BY id DESC")
+            rows = self.db.execute("SELECT id,title,goal,attention,backoff,keywords,tags,rss_sources "
+                                   "FROM items ORDER BY (goal!='open' OR attention='paused') DESC, "
+                                   "(backoff<=0.25) DESC, id DESC")
             for row in rows:
                 same_title = row["title"].casefold() == title.casefold()
-                same_anchors = any(signature) and signature == _anchors(
-                    row[field] for field in ("keywords", "tags", "rss_sources")
-                )
-                if same_title or same_anchors:
+                anchors = _anchors(row[field] for field in ("keywords", "tags", "rss_sources"))
+                restricted = row["goal"] != "open" or row["attention"] == "paused" or row["backoff"] <= 0.25
+                same_topic = restricted and signature[0] and signature[0] == anchors[0]
+                if same_title or (any(signature) and signature == anchors) or same_topic:
                     if row["goal"] != "open" or row["attention"] == "paused":
                         raise ValueError(f"existing item {row['id']} is closed or paused")
                     return row["id"]
@@ -279,7 +280,7 @@ class Store:
                 raise ValueError(f"item {item_id} is paused")
             self.db.execute("UPDATE items SET note=note||?,updated_at=? WHERE id=?",
                             ("\n" + text + "\n", now, item_id))
-            self.log("note_appended", {"id": item_id, "characters": len(text)}, now)
+            self.log("note_appended", {"id": item_id, "characters": len(text), "excerpt": text[:180]}, now)
 
     def replace_note(self, item_id, before, after, *, now=None):
         """Compact only the exact note version reviewed by housekeeping."""

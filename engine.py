@@ -9,6 +9,7 @@ from time import time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from . import ownership
 from .rss import SOURCES
 
 
@@ -208,18 +209,26 @@ class Engine:
                 tonic = 65 + (r["tonic"] - 65) * math.exp(-k * exploratory * undisturbed / (24 * HOUR))
             self.db.execute("UPDATE motives SET tonic=? WHERE name=?", (tonic, r["name"]))
 
-    def _pulse(self, text, source, amount, now):
+    def _pulse(self, text, source, amount, now, *, paused=False):
         matched = []
         folded = text.casefold()
-        for r in self.db.execute("SELECT * FROM items WHERE goal='open' AND attention != 'paused' "
+        for r in self.db.execute("SELECT * FROM items WHERE goal='open' "
                                  "ORDER BY is_user_responsibility DESC,id").fetchall():
             keywords = json.loads(r["keywords"]) + json.loads(r["tags"])
             if source not in json.loads(r["rss_sources"]) and not any(k in folded for k in keywords if k):
                 continue
+            if source is None and r["is_user_responsibility"]:
+                self.store.log("responsibility_mentioned", {"id": r["id"]}, now)
+            if paused or r["attention"] == "paused":
+                continue
             if r["attention"] == "active" or self.store.activate(r["id"], now):
                 matched.append(r["id"])
-        if self.policy.mode == "heartbeat":
+        if paused or self.policy.mode == "heartbeat":
             return
+        if len(matched) > 1:
+            # A later promotion can displace an earlier match from the active pool.
+            active = self.db.execute("SELECT id FROM items WHERE goal='open' AND attention='active'")
+            matched = {row[0] for row in active}.intersection(matched)
         pulse = amount * (1.25 if len(matched) > 1 else 1)
         for item_id in matched:
             self.db.execute("UPDATE items SET phasic=min(100,phasic+?*backoff) WHERE id=? AND attention='active'", (pulse, item_id))
@@ -234,8 +243,7 @@ class Engine:
                 self._advance(now)
             self.db.execute("UPDATE motives SET tonic=0,phasic=0,backoff=1,waiting=0 WHERE name='care'")
             self.store.set("last_chat", now)
-            if not paused:
-                self._pulse(text, None, 12.0, now)
+            self._pulse(text, None, 12.0, now, paused=paused)
 
     def toggle_source(self, name, enabled):
         if name not in SOURCES:
@@ -322,7 +330,8 @@ class Engine:
         return (run is not None and run["ended"] is None
                 and run["epoch"] == self.store.get("generation", 0)
                 and not self.store.get("paused", False)
-                and run["cycle"] == self._cycle(now) and now - run["started"] < LEASE)
+                and run["cycle"] == self._cycle(now) and now - run["started"] < LEASE
+                and ownership.alive(self.store, run["id"]))
 
     def is_current(self, run_id, now=None):
         run = self._running()
@@ -353,6 +362,9 @@ class Engine:
             if not updated:
                 raise ValueError("No corresponding request reservation")
             self.store.log("usage", {"run": run_id, "tokens": tokens, "cost": cost}, timestamp(now))
+            if tokens > bound:
+                self.store.log("request.overrun", {"run": run_id, "reserved": bound, "actual": tokens}, timestamp(now))
+                self.finish(run_id, None, now)
 
     def account(self, run_id, tokens, cost=0, now=None):
         if tokens < 0:
@@ -391,6 +403,7 @@ class Engine:
                     raise ValueError(f"Unknown pressure member or release label: {key} {label}")
                 self._discharge(key, label)
         self.db.execute("UPDATE runs SET ended=? WHERE id=?", (now, run["id"]))
+        ownership.retire(self.store, run["id"])
         self.store.log("run.finished", {"run": run["id"], "interrupted": labels is None, "valid": valid,
                                         "labels": labels, "tokens": run["spent"], "unsettled": run["reserved"]}, now)
 

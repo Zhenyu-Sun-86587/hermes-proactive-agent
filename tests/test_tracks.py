@@ -35,14 +35,18 @@ def test_deepseek_fixed_wire_cap_blocks_unfunded_review(tmp_path, monkeypatch):
     with Store(tmp_path) as store:
         engine = Budget(store)
         payload = {"user_evidence": []}
-        model = ctx([{}])
+        model = ctx([{"interests": [], "knowledge": "", "compact": "", "discard_ideas": [], "language": "und"}])
         engine.limit = tracks._REVIEW_OVERHEAD + len(tracks._context_json(model, payload).encode()) + 999
         with pytest.raises(ValueError, match="insufficient run budget"):
             tracks._review(model, engine, run("housekeeping"), payload)
         assert not model.llm.calls and engine.spent == 0
         engine.limit += 1
         tracks._review(model, engine, run("housekeeping"), payload)
-        assert model.llm.calls[0]["max_tokens"] == 1000
+        call = model.llm.calls[0]
+        assert call["max_tokens"] == 1000 and call["json_mode"] is True and "json_schema" not in call
+        assert json.dumps(tracks.REVIEW_SCHEMA, sort_keys=True) in call["instructions"]
+        task["api_mode"] = "anthropic_messages"
+        assert tracks.deepseek_review_task({"auxiliary": {"proactive_housekeeping": task}}, chat_only=True) is None
 
 
 class Model:
@@ -145,6 +149,8 @@ def test_fresh_foreground_research_append_finish(tmp_path):
         context = json.loads(text.split("Context records:\n")[1])
         assert context["recent_target_records"][str(item)] == ["- [finding] Already verified Release v1"]
         for args in [{"action": "search", "query": "Release"},
+                     {"action": "idea", "text": "Compare two build logs"},
+                     {"action": "explore", "title": "Build logs", "keywords": ["build"]},
                      {"action": "append", "id": item, "kind": "failed", "text": "Hash mismatch"},
                      {"action": "finish", "labels": {str(item): "no_progress"}}]:
             result = tracks.foreground_action(store, engine, run.id, args, None)
@@ -199,14 +205,14 @@ def test_housekeeping_interest_provenance_compaction_and_report(tmp_path, quiet,
             {"category": "stable", "summary": "Astronomy", "quote": "astronomy papers", "replaces": ""},
             {"category": "stable", "summary": "Football", "quote": "never said this", "replaces": ""}],
             "knowledge": "Reviewed observation", "compact": "Candidate observations checked.",
-            "discard_ideas": [old], "report": "Recent observations"}
+            "discard_ideas": [old], "language": "en"}
         messages = []
         def deliver(text, cutoff):
             messages.append(text)
             if success:
                 store.set("last_report_at", cutoff)
             return success
-        model = ctx([reply])
+        model = ctx([reply, {"report": "Recent observations"}])
         tracks.run_track(model, store, engine, run("housekeeping"), home, deliver)
         assert model.llm.calls[0]["json_schema"] == tracks.REVIEW_SCHEMA
         assert ("Astronomy" in tracks.read_digest(store, "interests") and
@@ -242,6 +248,38 @@ def test_repeat_interest_review_preserves_distinct_evidence_and_corrections(tmp_
         assert original not in updated and duplicate not in updated and other in updated and "最近改看 PostgreSQL" in updated
 
 
+def test_coverage_counts_interruptions_outside_the_recent_activity_sample(tmp_path):
+    with Store(tmp_path) as store:
+        for i in range(12):
+            store.log("run.finished", {"run": f"r{i}", "unsettled": 0, "interrupted": i == 0}, now=10+i)
+        ledger = tracks._coverage(store, 0, 30)
+        assert len(ledger["latest"]) == 8
+        assert all(not json.loads(row[1])["interrupted"] for row in ledger["latest"])
+        assert ledger["counts"]["run.finished"] == 12 and ledger["interrupted_runs"] == 1
+        assert tracks._coverage(store, 10, 30)["interrupted_runs"] == 0
+
+
+def test_delivered_history_is_excluded_from_the_period_report_request(tmp_path):
+    now = time.time()
+    with Store(tmp_path) as store:
+        item = store.create_item("previous-window-item", now=now-60)
+        store.append_note(item, "- [finding] old-evidence", now=now-55)
+        store.add_idea("previous-window-idea", now=now-50)
+        tracks._write_digest(store, "knowledge", "previous-window-digest")
+        store.set("last_report_at", now-30)
+        store.append_note(item, "- [finding] current-evidence", now=now-2)
+        model = ctx([{"interests": [], "knowledge": "", "compact": "", "discard_ideas": [], "language": "en"},
+                     {"report": "Current finding"}])
+        sent = []
+        tracks.run_track(model, store, Budget(store), run("housekeeping"), tmp_path,
+                         lambda message, cutoff: sent.append(message))
+        review, report = model.llm.calls
+        assert "previous-window-digest" in review["input"][0]["text"]
+        text = report["input"][0]["text"]
+        assert "current-evidence" in text and "previous-window" not in text and "old-evidence" not in text
+        assert report["json_schema"] == tracks.REPORT_SCHEMA and sent == ["Current finding"]
+
+
 def test_old_obligation_stays_in_report_after_slot_promotion_and_paging(tmp_path):
     with Store(tmp_path) as store:
         ids = [store.create_item(f"Duty {i}", now=time.time()-20*86400,
@@ -251,11 +289,34 @@ def test_old_obligation_stays_in_report_after_slot_promotion_and_paging(tmp_path
         assert store.item(item_id)["updated_at"] > time.time()-5
         engine = Budget(store)
         model = ctx([{"interests": [], "knowledge": "", "compact": "", "discard_ideas": [],
-                      "report": ""}])
+                      "language": "en"}, {"report": ""}])
         tracks.run_track(model, store, engine, run("housekeeping"), tmp_path, None)
-        payload = json.loads(model.llm.calls[0]["input"][0]["text"])
+        payload = json.loads(model.llm.calls[1]["input"][0]["text"])
         assert payload["stale_count"] == len(ids)
         assert item_id in [i["id"] for i in tracks._responsibilities(store, 12)["items"]]
+
+
+def test_owner_mentions_refresh_stale_obligations_without_reactivating_paused_items(tmp_path):
+    now = time.time()
+    old = now - 20 * 86400
+    with Store(tmp_path) as store:
+        engine = Engine(store, now=old)
+        ids = {key: store.create_item(key, keywords=[key], is_user_responsibility=True, now=old)
+               for key in ("mentioned", "paused-item", "global-pause", "feed-only", "unseen")}
+        store.control("pause_item", ids["paused-item"], now=old)
+        engine.chat("mentioned and paused-item received a measurement", now=now-1)
+        store.control("pause", now=now-1)
+        engine.chat("global-pause received a correction", now=now-1)
+        store.control("resume", now=now-1)
+        engine.ingest("hacker-news", [], now=now)
+        engine.ingest("hacker-news", [("new", "feed-only", "link", "")], now=now)
+        assert store.item(ids["paused-item"])["attention"] == "paused"
+        assert store.item(ids["global-pause"])["phasic"] == 0
+
+        model = ctx([{"interests": [], "knowledge": "", "compact": "", "discard_ideas": [], "language": "en"}, {"report": ""}])
+        tracks.run_track(model, store, Budget(store), run("housekeeping"), tmp_path, None)
+        payload = json.loads(model.llm.calls[1]["input"][0]["text"])
+        assert {i["id"] for i in payload["stale_responsibilities"]} == {ids["feed-only"], ids["unseen"]}
 
 
 def test_structured_review_reconciles_real_engine_unknown_cost(tmp_path):
@@ -263,15 +324,16 @@ def test_structured_review_reconciles_real_engine_unknown_cost(tmp_path):
         engine = Engine(store, Policy(quiet_start=0, quiet_end=0), now=time.time()-86500)
         session = engine.tick()
         assert session.track == "housekeeping"
-        result = {"interests": [], "knowledge": "", "compact": "", "discard_ideas": [], "report": ""}
+        result = {"interests": [], "knowledge": "", "compact": "", "discard_ideas": [], "language": "en"}
         class Reviewer:
             def complete_structured(self, **kwargs):
                 invoice = store.db.execute("SELECT reserved FROM runs WHERE id=?", (session.id,)).fetchone()[0]
                 assert invoice >= 2 * len(json.dumps(kwargs["json_schema"])) + kwargs["max_tokens"]
-                return SimpleNamespace(parsed=result, usage=SimpleNamespace(total_tokens=20, cost_usd=None))
+                parsed = {"report": ""} if kwargs["json_schema"] == tracks.REPORT_SCHEMA else result
+                return SimpleNamespace(parsed=parsed, usage=SimpleNamespace(total_tokens=20, cost_usd=None))
         model = SimpleNamespace(llm=Reviewer(), redact_text=lambda text, force: text)
         labels = tracks.run_track(model, store, engine, session, tmp_path, None)
         engine.finish(session.id, labels)
         events = store.events_since(0)
-        assert [e["detail"]["cost"] for e in events if e["kind"] == "usage"] == [None]
-        assert engine.snapshot()["budget"]["spent"] == 20
+        assert [e["detail"]["cost"] for e in events if e["kind"] == "usage"] == [None, None]
+        assert engine.snapshot()["budget"]["spent"] == 40

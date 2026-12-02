@@ -66,6 +66,16 @@ class StoreTests(unittest.TestCase):
                 worker.find_or_create_exploration("编译器", tags=["different"])
             self.assertNotEqual(worker.find_or_create_exploration("独立方向"), ident)
 
+    def test_keyword_identity_survives_new_tags_and_prior_duplicates(self):
+        ident = self.store.find_or_create_exploration("bench E17", keywords=["E17"], tags=["bench"])
+        self.store.db.execute("UPDATE items SET backoff=0.25 WHERE id=?", (ident,))
+        self.store.create_item("old duplicate", keywords=["e17"], tags=["review"])
+        self.assertEqual(self.store.find_or_create_exploration("rename", keywords=["e17"], tags=["review"]), ident)
+        self.store.control("cancel", ident)
+        with self.assertRaisesRegex(ValueError, "closed or paused"):
+            self.store.find_or_create_exploration("third name", keywords=["E17"])
+        self.assertNotEqual(self.store.find_or_create_exploration("separate", keywords=["E18"]), ident)
+
     def test_late_compaction_preserves_fresh_evidence_and_restart_keeps_notes(self):
         ident = self.store.create_item("复现实验")
         self.store.append_note(ident, "失败尝试：参数 X，结果 Y")

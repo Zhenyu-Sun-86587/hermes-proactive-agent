@@ -108,6 +108,24 @@ def _wire_bytes(value):
     return json.dumps(value, ensure_ascii=False, default=str).encode()
 
 
+def _chat_template_tokens(body):
+    """Discount ordinary English in the native system prompt and function schemas only."""
+    effective = {**body, **(body.get("extra_body") or {})}
+    messages = effective.get("messages") or []
+    tools = effective.get("tools") or []
+    if (not messages or messages[0].get("role") != "system"
+            or not isinstance(messages[0].get("content"), str)
+            or not tools or any(t.get("type") != "function" for t in tools)
+            or any(not isinstance(m.get("content"), (str, type(None))) for m in messages)):
+        return None
+    # Keep full bytes for dynamic content and long unbroken strings such as IDs.
+    # Estimate ordinary ASCII in the fixed template at one token per three bytes.
+    template = _wire_bytes([messages[0]["content"], tools])
+    ordinary = re.sub(rb"\S{32,}", b"", template)
+    ascii_bytes = sum(c < 128 for c in ordinary)
+    return len(_wire_bytes(body)) - ascii_bytes * 2 // 3 + 256
+
+
 def _deepseek_count(request):
     """Ask the official Messages counter about the exact input accepted on this wire."""
     import httpx
@@ -181,11 +199,20 @@ def _bounded(request, remaining, api_mode, route, receipt, counted=None, *, allo
                 input_bound = known_input + len(_wire_bytes(history[count:])) + 256
     if counted is not None:
         input_bound = counted + 256
+    cold_reservation = False
+    if api_mode == "chat_completions" and not known_input and remaining < input_bound + 2048:
+        estimate = _chat_template_tokens(body)
+        if estimate is not None:
+            input_bound = estimate
+            cold_reservation = True
     cap = min(2048, remaining - input_bound)
     if cap < 64:
         if allow_count and remaining > known_input + 256 + 64:
             return "count"
         return "budget"
+    for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+        if extra.get(key) is not None:
+            cap = min(cap, extra[key])
     if api_mode == "bedrock_converse":
         config = dict(body.get("inferenceConfig", {}))
         config["maxTokens"] = min(cap, config.get("maxTokens", cap))
@@ -194,13 +221,14 @@ def _bounded(request, remaining, api_mode, route, receipt, counted=None, *, allo
     else:
         if api_mode == "codex_responses":
             key = "max_output_tokens"
-        elif api_mode == "anthropic_messages" or "max_tokens" in body:
+        elif api_mode == "anthropic_messages" or "max_tokens" in body or route[1] == "deepseek":
             key = "max_tokens"
+            cap = min(cap, body.pop("max_completion_tokens", None) or cap)
         else:
             key = "max_completion_tokens"
         cap = min(cap, body.get(key) or cap)
         body[key] = cap
-    return body, input_bound + cap, signature
+    return body, remaining if cold_reservation else input_bound + cap, signature
 
 
 def register(ctx):
@@ -285,7 +313,15 @@ def register(ctx):
             # provider. Preserve the admission boundary and surface the underlying error.
             logging.getLogger(__name__).exception("Proactive request admission failed")
             return _stop_reply(api_mode)
-        return next_call(body)
+        response = next_call(body)
+        # Hermes retries length-truncated Chat responses before post_api_request.
+        # Settle the provider's available invoice before that retry can spend again.
+        choices = getattr(response, "choices", None)
+        usage = getattr(response, "usage", None)
+        if api_mode == "chat_completions" and choices and choices[0].finish_reason == "length" and usage:
+            receipt(usage={"prompt_tokens": usage.prompt_tokens, "total_tokens": usage.total_tokens},
+                    api_request_id=api_request_id, session_id=session_id, task_id=task_id)
+        return response
 
     def receipt(*, usage=None, api_request_id="", session_id="", task_id="", **kwargs):
         if not worker() or not usage or not usage.get("total_tokens"):

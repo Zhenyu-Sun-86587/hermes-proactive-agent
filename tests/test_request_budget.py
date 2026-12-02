@@ -63,7 +63,7 @@ def test_only_identical_invoiced_history_reuses_provider_input_count(callbacks, 
     handles, engine, run = callbacks
     messages = [{"role": "user", "content": "历史" * 1100}]
     body = {"messages": messages, "tools": []}
-    route = dict(api_mode="chat_completions", provider="deepseek", base_url="https://api.deepseek.com/v1",
+    route = dict(api_mode="chat_completions", provider="custom", base_url="https://model.example/v1",
                  model="deepseek-flash", session_id="worker-session")
     calls = []
     execute = handles["llm_execution"]
@@ -224,3 +224,89 @@ def test_auxiliary_reservation_and_settlement(callbacks):
     assert 24 < engine.snapshot()["budget"]["spent"] < 512
     handles["post_auxiliary_call"](**identity, usage={"total_tokens": 19})
     assert engine.snapshot()["budget"]["spent"] == 19
+
+
+def test_lost_scheduler_blocks_old_gateway_and_accepts_late_receipt(callbacks):
+    from proactive_agent import ownership, tracks
+
+    handles, engine, run = callbacks
+    store = engine.store
+    route = dict(session_id="worker-session", api_mode="chat_completions")
+    requests = []
+    body = {"messages": [{"role": "user", "content": "research"}]}
+    with ownership.hold(store, run.id):
+        handles["llm_execution"](request=body, next_call=requests.append, api_request_id="paid", **route)
+        assert handles["pre_tool_call"](tool_name="proactive_work", args={}, session_id="worker-session") is None
+
+    # A replacement scheduler has its own lock. An in-flight native gateway
+    # cannot borrow that owner's identity to act or spend against the old run.
+    with ownership.hold(store, "replacement"):
+        assert not engine.is_current(run.id)
+        assert handles["pre_tool_call"](tool_name="web_search", args={}, session_id="worker-session")["action"] == "block"
+        with pytest.raises(ValueError, match="foreground run stopped"):
+            tracks.foreground_action(store, engine, run.id, {"action": "ideas"}, None)
+        handles["llm_execution"](request=body, next_call=requests.append, api_request_id="late", **route)
+        assert len(requests) == 1
+        engine.restart()
+        assert not store.get("supervised:" + run.id)
+        handles["post_api_request"](usage={"total_tokens": 91}, api_request_id="paid", session_id="worker-session")
+    assert tuple(store.db.execute("SELECT spent,reserved FROM runs WHERE id=?", (run.id,)).fetchone()) == (91, 0)
+
+
+def test_chat_cold_reserves_balance_caps_provider_and_charges_dynamic_data(callbacks):
+    from proactive_agent import hooks
+
+    handles, engine, run = callbacks
+    body = {"messages": [{"role": "system", "content": "Read available research evidence. " * 360},
+                         {"role": "user", "content": "测量"}],
+            "tools": [{"type": "function", "function": {"name": "proactive_work"}}],
+            "extra_body": {"max_tokens": 200000}, "max_completion_tokens": 700}
+    estimated = hooks._chat_template_tokens(body)
+    assert estimated < 6000 < len(hooks._wire_bytes(body))
+    engine.db.execute("UPDATE runs SET token_limit=6000 WHERE id=?", (run.id,))
+    args = dict(request=body, session_id="worker-session", api_mode="chat_completions",
+                provider="deepseek", api_request_id="cold")
+    calls = []
+    handles["llm_execution"](next_call=calls.append, **args)
+    assert calls[0]["max_tokens"] == 700 and "max_completion_tokens" not in calls[0]
+    assert calls[0]["extra_body"] == {} and engine.remaining(run.id) == 0
+    handles["post_api_request"](usage={"prompt_tokens": 3000, "total_tokens": 3100},
+                                session_id=args["session_id"], api_request_id="cold")
+    assert engine.remaining(run.id) == 2900
+    body["messages"].append({"role": "tool", "content": "实测" * 1100})
+    handles["llm_execution"](next_call=calls.append, **{**args, "api_request_id": "oversized"})
+    assert len(calls) == 1
+    body["extra_body"]["messages"] = [{"role": "user", "content": [{"type": "image_url"}]}]
+    assert hooks._chat_template_tokens(body) is None
+
+
+def test_truncated_response_settles_once_before_native_retry(callbacks):
+    handles, engine, run = callbacks
+    usage = SimpleNamespace(prompt_tokens=73, total_tokens=146)
+    reply = SimpleNamespace(choices=[SimpleNamespace(finish_reason="length")], usage=usage)
+    args = dict(api_mode="chat_completions", api_request_id="length", session_id="worker-session")
+    assert handles["llm_execution"](request={"messages": []}, next_call=lambda body: reply, **args) is reply
+    handles["post_api_request"](usage=vars(usage), api_request_id="length", session_id="worker-session")
+    assert tuple(engine.db.execute("SELECT spent,reserved FROM runs").fetchone()) == (146, 0)
+    assert len([e for e in engine.store.events_since(0) if e["kind"] == "usage"]) == 1
+
+
+def test_overrun_books_full_invoice_and_ends_run(callbacks):
+    handles, engine, run = callbacks
+    args = dict(api_mode="chat_completions", api_request_id="overrun", session_id="worker-session")
+    handles["llm_execution"](request={"messages": []}, next_call=lambda body: None, **args)
+    bound = engine.db.execute("SELECT bound FROM api_attempts").fetchone()[0]
+    handles["post_api_request"](usage={"total_tokens": bound + 4}, api_request_id="overrun",
+                                session_id="worker-session")
+    assert tuple(engine.db.execute("SELECT spent,reserved FROM runs").fetchone()) == (bound + 4, 0)
+    assert not engine.is_current(run.id)
+    assert handles["pre_tool_call"](tool_name="proactive_work", args={}, session_id="worker-session")["action"] == "block"
+
+
+def test_provider_output_setting_can_lower_the_scheduler_cap(callbacks):
+    handles, _, _ = callbacks
+    calls = []
+    handles["llm_execution"](request={"messages": [], "extra_body": {"max_tokens": 42}},
+                             next_call=calls.append, api_mode="chat_completions", provider="deepseek",
+                             session_id="worker-session", api_request_id="lower-cap")
+    assert calls[0]["max_tokens"] == 42 and calls[0]["extra_body"] == {}

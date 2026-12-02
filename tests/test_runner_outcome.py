@@ -24,7 +24,7 @@ def test_oneshot_foreground_exit(tmp_path, monkeypatch, capsys, reason, pending,
     pytest.importorskip("hermes_cli.chat_launch")
     from proactive_agent import runner
 
-    def supervised_session(ctx, store, engine, run, lock):
+    def supervised_session(ctx, store, engine, run):
         if pending:
             engine.reserve(run.id, pending)
         if reason:

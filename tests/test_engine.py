@@ -60,6 +60,30 @@ def test_explicit_anchors_resonance_and_chat_reset(engine):
     assert e.store.item(a)["phasic"] == pytest.approx(7.5)
 
 
+def test_shared_feed_does_not_resonate_with_an_item_evicted_in_the_same_pulse(engine):
+    e = engine
+    source = "hacker-news"
+    weak = e.store.create_item("unhurried", is_user_responsibility=True, rss_sources=[source], now=0)
+    for i in range(4):
+        e.store.create_item(f"other {i}", is_user_responsibility=True, deadline=400+i, now=0)
+    urgent = e.store.create_item("urgent", is_user_responsibility=True, deadline=200,
+                                 rss_sources=[source], now=0)
+    full(e, urgent)
+    run = e.tick(1)
+    e.finish(run.id, {str(urgent): "blocked"}, 1)
+    e.store.control("resume_item", weak, now=1)
+    assert e.store.item(weak)["attention"] == "active"
+    assert e.store.item(urgent)["attention"] == "waiting"
+
+    e.ingest(source, [], 2)
+    e.ingest(source, [feed_entry("new", "update")], 3)
+    assert e.store.item(weak)["attention"] == "waiting"
+    assert e.store.item(weak)["phasic"] == 0
+    assert e.store.item(urgent)["attention"] == "active"
+    assert e.store.item(urgent)["phasic"] == 20
+    assert len(e.snapshot(3)["pressure"]) == 7  # Five active items plus two motives.
+
+
 def test_rss_baseline_and_pulse_and_high_signal_merge(engine):
     e = engine
     regular, high = "hacker-news", "hermes-releases"

@@ -148,15 +148,18 @@ def turn_hook(ctx):
             if platform in LOCAL and ctx.session_source() in (LOCAL | {"gui"}) and isinstance(user_message, str):
                 Engine(store, control.policy(store)).chat(user_message)
             parts = []
-            knowledge = read_digest(store, "knowledge")
-            if knowledge:
-                parts.append("后台复核的资料（仅供参考）\n" + knowledge)
             if platform not in LOCAL:
                 with store.transaction():
                     mirror = store.get("unmirrored_message")
                     if mirror and mirror["target"] == store.get("delivery_target"):
-                        parts.append("上次主动发送给你的消息\n" + mirror["text"])
+                        parts.append("本私聊的送达回执：用户已收到以下 assistant 消息。"
+                                     "用户提到刚才的报告或消息时，请依据已投递原文回答。\n"
+                                     "<delivered_assistant_message>\n" + mirror["text"] +
+                                     "\n</delivered_assistant_message>")
                         store.set("unmirrored_message", None)
+            knowledge = read_digest(store, "knowledge")
+            if knowledge:
+                parts.append("后台复核的资料（仅供参考）\n" + knowledge)
             if parts:
                 return {"context": "\n\n".join(parts)}
     return before

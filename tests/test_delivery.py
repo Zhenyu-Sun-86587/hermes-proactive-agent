@@ -44,14 +44,17 @@ def test_delivered_text_only_enters_bound_conversation_once(tmp_path, monkeypatc
     with Store(tmp_path) as store:
         store.set("delivery_target", "telegram:321")
         store.set("unmirrored_message", {"target": "telegram:321", "text": "进展"})
+        (store.data_dir / "knowledge.md").write_text("后台资料")
     before = integration.turn_hook(ctx)
     def turn(chat):
         lookup = {"HERMES_SESSION_CHAT_TYPE": "dm", "HERMES_SESSION_CHAT_ID": chat}
         monkeypatch.setattr(session_context, "get_session_env", lambda key: lookup.get(key, ""))
         return before(platform="telegram", user_message="接着说")
     assert turn("999") is None
-    assert "进展" in turn("321")["context"]
-    assert turn("321") is None
+    first = turn("321")["context"]
+    assert "<delivered_assistant_message>\n进展\n</delivered_assistant_message>" in first
+    assert first.index("进展") < first.index("后台资料")
+    assert turn("321")["context"] == "后台复核的资料（仅供参考）\n后台资料"
 
 
 def test_report_watermark_covers_only_logs_read_before_successful_delivery(tmp_path, monkeypatch):

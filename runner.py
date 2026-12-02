@@ -12,7 +12,7 @@ from dataclasses import asdict
 
 from hermes_cli.chat_launch import hermes_command
 
-from . import control, hooks, rss, tracks
+from . import control, hooks, ownership, rss, tracks
 from .engine import Engine, Run
 
 
@@ -76,7 +76,7 @@ def execute(ctx, store, peer_home):
                                                       report_through=cutoff))
 
 
-def supervise(ctx, store, engine, run, lock):
+def supervise(ctx, store, engine, run):
     seconds = ctx.get_config("run_seconds", 300)
     turns = ctx.get_config("max_turns", 8)
     if seconds <= 0 or turns <= 0:
@@ -93,11 +93,10 @@ def supervise(ctx, store, engine, run, lock):
         args = ["-p", profile, "proactive", "execute-run"]
         payload = json.dumps(asdict(run))
     # The CLI's quiet-session SIGTERM handler interrupts its remote gateway turn.
-    # The inherited file lock also covers a worker whose parent was abruptly killed.
     deadline = time.monotonic() + seconds + 30
     with subprocess.Popen(hermes_command(args), stdin=subprocess.PIPE, text=True,
                           stdout=subprocess.DEVNULL, cwd=store.data_dir,
-                          pass_fds=(lock.fileno(),), start_new_session=True) as child:
+                          start_new_session=True) as child:
         try:
             child.stdin.write(payload)
             child.stdin.close()
@@ -113,6 +112,38 @@ def supervise(ctx, store, engine, run, lock):
                     os.killpg(child.pid, signal.SIGKILL)
             child.wait()
     return child.returncode
+
+
+def _execute_admitted(ctx, store, engine, run, once):
+    labels = None
+    budget_stop = False
+    try:
+        code = supervise(ctx, store, engine, run)
+        if not code:
+            labels = (store.get("release:" + run.id) if run.track == "foreground" else {})
+    finally:
+        with store.transaction():
+            if labels is None and engine.is_current(run.id):
+                stop = store.db.execute("""
+                    SELECT json_extract(e.detail,'$.reason') AS reason, r.reserved
+                    FROM runs r JOIN events e ON e.at >= r.started
+                    WHERE r.id=? AND e.kind='request.stopped'
+                      AND json_extract(e.detail,'$.run')=r.id
+                    ORDER BY e.id DESC LIMIT 1
+                """, (run.id,)).fetchone()
+                budget_stop = bool(stop and stop["reason"] == "budget" and not stop["reserved"])
+            engine.finish(run.id, labels)
+            store.db.execute("DELETE FROM state WHERE key=?", ("release:" + run.id,))
+
+    failed = bool(code or (labels is None and not budget_stop))
+    result = {"run": run.id, "track": run.track, "exit": code or int(failed)}
+    if not code and failed:
+        result["child_exit"] = code
+    if not code and budget_stop:
+        result["reason"] = "budget"
+    print(control.json_text(result), flush=True)
+    if once and failed:
+        raise SystemExit(1)
 
 
 def run_loop(ctx, store, *, once):
@@ -134,35 +165,8 @@ def run_loop(ctx, store, *, once):
                 rss.poll(engine)
                 run = engine.tick(housekeeping_due=tracks.housekeeping_due(store))
             if run:
-                labels = None
-                budget_stop = False
-                try:
-                    code = supervise(ctx, store, engine, run, lock)
-                    if not code:
-                        labels = (store.get("release:" + run.id) if run.track == "foreground" else {})
-                finally:
-                    with store.transaction():
-                        if labels is None and engine.is_current(run.id):
-                            stop = store.db.execute("""
-                                SELECT json_extract(e.detail,'$.reason') AS reason, r.reserved
-                                FROM runs r JOIN events e ON e.at >= r.started
-                                WHERE r.id=? AND e.kind='request.stopped'
-                                  AND json_extract(e.detail,'$.run')=r.id
-                                ORDER BY e.id DESC LIMIT 1
-                            """, (run.id,)).fetchone()
-                            budget_stop = bool(stop and stop["reason"] == "budget" and not stop["reserved"])
-                        engine.finish(run.id, labels)
-                        store.db.execute("DELETE FROM state WHERE key=?", ("release:" + run.id,))
-
-                failed = bool(code or (labels is None and not budget_stop))
-                result = {"run": run.id, "track": run.track, "exit": code or int(failed)}
-                if not code and failed:
-                    result["child_exit"] = code
-                if not code and budget_stop:
-                    result["reason"] = "budget"
-                print(control.json_text(result), flush=True)
-                if once and failed:
-                    raise SystemExit(1)
+                with ownership.hold(store, run.id):
+                    _execute_admitted(ctx, store, engine, run, once)
             elif once:
                 print(control.json_text({"wake": False, "paused": store.get("paused")}))
             if once:

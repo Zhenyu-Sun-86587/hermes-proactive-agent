@@ -1,6 +1,6 @@
 # proactive-agent V1
 
-为 Hermes 增加无人提问时的主动研究。Profile A 接受交办、取消和暂停，Profile B 运行零 Token 调度器。获得预算后，前台会新建一个带只读工具的 Hermes 会话。低频内务轨通过一次结构化模型调用整理笔记和汇报。原型在 Linux 和工作区内的 Hermes 源码版本 `90f5ed2c` 上验证。
+为 Hermes 增加无人提问时的主动研究。Profile A 接受交办、取消和暂停，Profile B 运行零 Token 调度器。获得预算后，前台会新建一个带只读工具的 Hermes 会话。低频内务轨用结构化模型调用整理笔记。需要周期汇报时，另一次调用只读取本期事件和待用户决定的长期责任，两次用量分别计入预算。原型在 Linux 和工作区内的 Hermes 源码版本 `90f5ed2c` 上验证。
 
 ## 安装与启动
 
@@ -65,6 +65,8 @@ hermes -p default proactive configure --delivery live
 B 需要使用 Hermes 自己执行工具循环的模型路由。本地端点集成测试走 Chat Completions。由外部 agent 自行执行工具的后端绕过 Hermes 执行钩子，B 会拒绝这类路由。
 
 前台通过原生工具集和 `pre_tool_call` 双重约束执行。主推理请求由 `llm_execution` 预扣输入及输出额度，`post_api_request` 收到实际用量后核销。进程中断或提供方未返回用量时保留预扣。成本取决于宿主是否返回价格。额外开启的 Hermes 辅助任务通过 `post_auxiliary_call` 接收账单，宿主只为这类调用提供观察钩子。基线运行请保持 `init-worker` 的 B 配置。
+
+Chat Completions 首轮若按整包字节预扣会超出余额，插件仅对系统提示词和函数工具定义中的普通 ASCII 按约三字节一 token 估算。动态消息、工具结果、非 ASCII 和模板中的长连续字符串按 UTF-8 字节保留，另加 256 tokens 的协议余量。使用这条估算时先独占当轮可用余额，并在实际发出的请求上限制输出。估算依赖模型的分词方式，供应商仍可能返回超出预扣的账单。插件全额记账，立即结束该轮；缺回执时保留预扣。整个路径只用 Python 标准库。
 
 同一轮次、模型路由、工具配置和消息前缀完全匹配时，后续请求复用实际输入回执，仅对新增消息按字节估算。使用 DeepSeek 官方 Anthropic Messages 路由时，若本地估算超过余额，可用官方 `count_tokens` 核对实际输入后再决定是否放行。模型提交 `finish` 后直接结束本轮收费调用。无未结预扣的正常预算熔断会使 `tick` 返回 0，并在结果中给出 `reason=budget`。
 
