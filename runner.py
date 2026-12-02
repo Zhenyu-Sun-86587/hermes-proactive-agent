@@ -135,17 +135,33 @@ def run_loop(ctx, store, *, once):
                 run = engine.tick(housekeeping_due=tracks.housekeeping_due(store))
             if run:
                 labels = None
+                budget_stop = False
                 try:
                     code = supervise(ctx, store, engine, run, lock)
                     if not code:
                         labels = (store.get("release:" + run.id) if run.track == "foreground" else {})
                 finally:
                     with store.transaction():
+                        if labels is None and engine.is_current(run.id):
+                            stop = store.db.execute("""
+                                SELECT json_extract(e.detail,'$.reason') AS reason, r.reserved
+                                FROM runs r JOIN events e ON e.at >= r.started
+                                WHERE r.id=? AND e.kind='request.stopped'
+                                  AND json_extract(e.detail,'$.run')=r.id
+                                ORDER BY e.id DESC LIMIT 1
+                            """, (run.id,)).fetchone()
+                            budget_stop = bool(stop and stop["reason"] == "budget" and not stop["reserved"])
                         engine.finish(run.id, labels)
                         store.db.execute("DELETE FROM state WHERE key=?", ("release:" + run.id,))
 
-                print(control.json_text({"run": run.id, "track": run.track, "exit": code}), flush=True)
-                if once and (code or labels is None):
+                failed = bool(code or (labels is None and not budget_stop))
+                result = {"run": run.id, "track": run.track, "exit": code or int(failed)}
+                if not code and failed:
+                    result["child_exit"] = code
+                if not code and budget_stop:
+                    result["reason"] = "budget"
+                print(control.json_text(result), flush=True)
+                if once and failed:
                     raise SystemExit(1)
             elif once:
                 print(control.json_text({"wake": False, "paused": store.get("paused")}))

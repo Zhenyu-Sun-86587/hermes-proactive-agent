@@ -3,6 +3,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from hermes_cli.plugins_context import PluginContext
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
@@ -10,6 +11,38 @@ from persistence_assembly import open_persistence, profile_scope
 from proactive_agent import tracks
 from proactive_agent.engine import Engine, Policy
 from proactive_agent.store import Store
+
+
+@pytest.fixture(autouse=True)
+def isolated_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile"))
+
+
+def test_context_json_keeps_budget_and_redacts_each_text_record():
+    credential = "sk-" + "A1b2C3d4" * 4
+    records = {"budget": {"cycle_tokens": 40000}, "coverage": {"reported_tokens": 594},
+               "notes": [{"text": "API_KEY=" + credential}, "核对覆盖索引"], "targets": ["care"]}
+    result = json.loads(tracks._context_json(SimpleNamespace(
+        redact_text=lambda text, force: PluginContext.redact_text(None, text, force=force)), records))
+    assert result["budget"] == records["budget"] and result["coverage"] == records["coverage"]
+    assert credential not in result["notes"][0]["text"]
+    assert result["notes"][1] == "核对覆盖索引" and result["targets"] == ["care"]
+
+
+def test_deepseek_fixed_wire_cap_blocks_unfunded_review(tmp_path, monkeypatch):
+    task = {"provider": "deepseek", "extra_body": {"max_tokens": 1000}}
+    monkeypatch.setattr(tracks, "load_config_readonly", lambda: {"auxiliary": {"proactive_housekeeping": task}})
+    with Store(tmp_path) as store:
+        engine = Budget(store)
+        payload = {"user_evidence": []}
+        model = ctx([{}])
+        engine.limit = tracks._REVIEW_OVERHEAD + len(tracks._context_json(model, payload).encode()) + 999
+        with pytest.raises(ValueError, match="insufficient run budget"):
+            tracks._review(model, engine, run("housekeeping"), payload)
+        assert not model.llm.calls and engine.spent == 0
+        engine.limit += 1
+        tracks._review(model, engine, run("housekeeping"), payload)
+        assert model.llm.calls[0]["max_tokens"] == 1000
 
 
 class Model:
@@ -106,8 +139,11 @@ def test_fresh_foreground_research_append_finish(tmp_path):
     with Store(tmp_path) as store:
         item, engine, run = admitted(store)
         engine.ingest("hermes-releases", [("release-1", "Release v1", "https://example.org", "summary")])
+        store.append_note(item, "- [finding] Already verified Release v1")
         text = tracks.foreground_prompt(ctx([]), store, engine, run, tmp_path)
         assert "proactive_work" in text and "Release" in text
+        context = json.loads(text.split("Context records:\n")[1])
+        assert context["recent_target_records"][str(item)] == ["- [finding] Already verified Release v1"]
         for args in [{"action": "search", "query": "Release"},
                      {"action": "append", "id": item, "kind": "failed", "text": "Hash mismatch"},
                      {"action": "finish", "labels": {str(item): "no_progress"}}]:
@@ -182,6 +218,28 @@ def test_housekeeping_interest_provenance_compaction_and_report(tmp_path, quiet,
         assert native.read_text() == "I read astronomy papers"
         assert (store.get("last_report_at") > 1) == advanced
         assert messages == ([] if quiet else ["Recent observations"])
+
+
+def test_repeat_interest_review_preserves_distinct_evidence_and_corrections(tmp_path):
+    source = "我长期关注 SQLite 查询计划，也研究覆盖索引。最近改看 PostgreSQL。"
+    evidence = "SQLite 查询计划"
+    original = f"- [stable] 研究 SQLite 的执行计划 («{evidence}»)"
+    duplicate = f"- [stable] 关注 SQLite 查询规划 («{evidence}»)"
+    other = "- [stable] 索引 («覆盖索引»)"
+    with Store(tmp_path) as store:
+        tracks._write_digest(store, "interests", "\n".join([original, duplicate, other]))
+        repeated = {"category": "stable", "summary": "SQLite 执行计划", "quote": evidence, "replaces": ""}
+        another = {**repeated, "category": "recent"}
+        assert tracks._update_interests(store, [repeated, another], [source]) == 1
+        first = tracks.read_digest(store, "interests")
+        assert first.splitlines() == [f"- [recent] SQLite 执行计划 («{evidence}»)", original, other]
+        assert tracks._update_interests(store, [repeated, another], [source]) == 0
+        assert tracks.read_digest(store, "interests") == first
+        tracks._write_digest(store, "interests", first + duplicate)
+        correction = {**repeated, "summary": "PostgreSQL", "quote": "最近改看 PostgreSQL", "replaces": original}
+        assert tracks._update_interests(store, [correction], [source]) == 1
+        updated = tracks.read_digest(store, "interests")
+        assert original not in updated and duplicate not in updated and other in updated and "最近改看 PostgreSQL" in updated
 
 
 def test_old_obligation_stays_in_report_after_slot_promotion_and_paging(tmp_path):

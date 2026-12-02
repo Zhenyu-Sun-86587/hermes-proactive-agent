@@ -1,4 +1,5 @@
 """Bind a native Hermes session to one admitted run and charge its actual requests."""
+import hashlib
 import json
 import logging
 import re
@@ -16,6 +17,7 @@ TOOLSETS = "web,session_search,proactive_worker"
 ALLOWED = {"proactive_work", "web_search", "web_extract", "session_search"}
 RUN_HEADER = re.compile(r"PROACTIVE_RUN ([0-9a-f]{32})(?:\n|$)")
 NATIVE_WIRES = {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"}
+DEEPSEEK_ANTHROPIC = "https://api.deepseek.com/anthropic"
 STOP_MESSAGE = "Proactive session stopped by its control or token budget."
 
 
@@ -91,9 +93,8 @@ def _bind(ctx, store, engine, user_message, session_id, task_id, platform, is_fi
         store.log("session.bound", {"run": run_id, "session": session_id})
 
 
-def _stop_reply(api_mode):
+def _stop_reply(api_mode, text=STOP_MESSAGE):
     """Normal terminal content from execution middleware; no provider or other session is touched."""
-    text = STOP_MESSAGE
     if api_mode == "anthropic_messages":
         return SimpleNamespace(content=[SimpleNamespace(type="text", text=text)], stop_reason="end_turn", usage=None)
     if api_mode == "codex_responses":
@@ -103,10 +104,49 @@ def _stop_reply(api_mode):
     return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
 
 
-def _bounded(request, remaining, api_mode):
-    """Reserve the UTF-8 wire size and framing before granting an output cap."""
+def _wire_bytes(value):
+    return json.dumps(value, ensure_ascii=False, default=str).encode()
+
+
+def _deepseek_count(request):
+    """Ask the official Messages counter about the exact input accepted on this wire."""
+    import httpx
+    from hermes_cli.config import get_env_value
+
+    fields = {"model", "system", "messages", "tools", "tool_choice", "thinking"}
+    generation = {"max_tokens", "max_completion_tokens", "max_output_tokens", "stream", "top_p",
+                  "top_k", "temperature", "stop_sequences", "metadata"}
+    # SDK extra_body is merged over the native body. Unrecognized input-affecting
+    # fields (or transport overrides) cannot be silently left out of the count.
+    body = {k: v for k, v in request.items() if k not in ("extra_body", "timeout")}
+    body.update(request.get("extra_body") or {})
+    unknown = body.keys() - fields - generation
+    missing = {"model", "messages"} - body.keys()
+    if unknown or missing:
+        return {"input_tokens": None, "error": "request_fields", "unknown": sorted(unknown), "missing": sorted(missing)}
+    key = get_env_value("DEEPSEEK_API_KEY")
+    if not key:
+        return {"input_tokens": None, "error": "missing_credential"}
+    try:
+        response = httpx.post(DEEPSEEK_ANTHROPIC + "/v1/messages/count_tokens",
+                              json={k: v for k, v in body.items() if k in fields},
+                              headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+                              timeout=10, follow_redirects=False)
+        response.raise_for_status()
+        count = response.json()["input_tokens"]
+    except httpx.HTTPStatusError as exc:
+        return {"input_tokens": None, "error": "HTTPStatusError", "status": exc.response.status_code}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        return {"input_tokens": None, "error": type(exc).__name__}
+    if type(count) is not int or count <= 0:
+        return {"input_tokens": None, "error": "invalid_input_tokens"}
+    return {"input_tokens": count}
+
+
+def _bounded(request, remaining, api_mode, route, receipt, counted=None, *, allow_count=False):
+    """Use invoiced input only for an identical request prefix on the same model route."""
     if api_mode not in NATIVE_WIRES:
-        return None
+        return "unsupported"
     body = dict(request)
     # SDK extra_body overrides named kwargs. Only the scheduler owns output limits.
     extra = body.get("extra_body") or {}
@@ -119,14 +159,33 @@ def _bounded(request, remaining, api_mode):
         for tool in layer.get("tools") or ():
             kind = tool.get("type", "function")
             if kind not in {"function", "custom", "web_search", "web_search_preview"}:
-                return None
+                return "unsupported"
         if any(p.get("id") not in {"pareto-router", "web"} for p in layer.get("plugins") or ()):
-            return None
+            return "unsupported"
     # Count the effective payload, including tool schemas and the actual system prompt.
-    input_bound = len(json.dumps(body, ensure_ascii=False, default=str).encode()) + 256
+    input_bound = len(_wire_bytes(body)) + 256
+    history_key = "input" if api_mode == "codex_responses" else "messages"
+    history = body.get(history_key)
+    signature = None
+    known_input = 0
+    if isinstance(history, list):
+        options = {key: value for key, value in body.items() if key != history_key}
+        def digest(messages):
+            return hashlib.sha256(_wire_bytes([route, api_mode, options, messages])).hexdigest()
+
+        signature = {"count": len(history), "hash": digest(history)}
+        if receipt and receipt["count"] <= len(history):
+            count = receipt["count"]
+            if digest(history[:count]) == receipt["hash"]:
+                known_input = receipt["prompt_tokens"]
+                input_bound = known_input + len(_wire_bytes(history[count:])) + 256
+    if counted is not None:
+        input_bound = counted + 256
     cap = min(2048, remaining - input_bound)
     if cap < 64:
-        return None
+        if allow_count and remaining > known_input + 256 + 64:
+            return "count"
+        return "budget"
     if api_mode == "bedrock_converse":
         config = dict(body.get("inferenceConfig", {}))
         config["maxTokens"] = min(cap, config.get("maxTokens", cap))
@@ -137,13 +196,11 @@ def _bounded(request, remaining, api_mode):
             key = "max_output_tokens"
         elif api_mode == "anthropic_messages" or "max_tokens" in body:
             key = "max_tokens"
-        elif api_mode == "chat_completions":
-            key = "max_completion_tokens"
         else:
-            return None
+            key = "max_completion_tokens"
         cap = min(cap, body.get(key) or cap)
         body[key] = cap
-    return body, input_bound + cap
+    return body, input_bound + cap, signature
 
 
 def register(ctx):
@@ -167,7 +224,8 @@ def register(ctx):
             return _blocked("Only this worker profile's sessions are available")
         with worker_store(ctx) as store:
             run_id = bound_run(ctx, store, session_id, task_id)
-            if not run_id or not Engine(store, policy(store)).is_current(run_id):
+            if (not run_id or not Engine(store, policy(store)).is_current(run_id)
+                    or store.get("release:" + run_id) is not None):
                 return _blocked("An active proactive session is required")
 
     def after_tool(*, tool_name, session_id="", task_id="", duration_ms=None, **kwargs):
@@ -178,26 +236,50 @@ def register(ctx):
                     store.log("tool.called", {"run": run_id, "tool": tool_name, "duration_ms": duration_ms})
 
     def execute(*, request, next_call, api_mode="", api_request_id="", session_id="", task_id="",
-                provider="", base_url="", **kwargs):
+                provider="", base_url="", model="", **kwargs):
         if not worker():
             return next_call(request)
         # The host skips middleware that raises. Return a terminal reply when admission fails.
         try:
             with worker_store(ctx) as store:
                 engine = Engine(store, policy(store))
+                run_id = bound_run(ctx, store, session_id, task_id)
+                if not run_id:
+                    return _stop_reply(api_mode)
+                if store.get("release:" + run_id) is not None:
+                    # Hermes asks for a final assistant turn after a tool result. finish has
+                    # already committed the model's labels and completed the research.
+                    return _stop_reply(api_mode, "Research session finished.")
+                route = (run_id, provider, base_url, model)
+                counted = None
+                count_result = None
+                external = _agent_provider(provider, base_url)
+                if not external and api_mode == "anthropic_messages" and str(base_url).rstrip("/") == DEEPSEEK_ANTHROPIC:
+                    if _bounded(request, engine.remaining(run_id), api_mode, route,
+                                store.get("wire_receipt"), allow_count=True) == "count":
+                        count_result = _deepseek_count(request)
+                        counted = count_result["input_tokens"]
                 with store.transaction():
-                    run_id = bound_run(ctx, store, session_id, task_id)
-                    if not run_id or _agent_provider(provider, base_url):
+                    if counted is not None and store.get("release:" + run_id) is not None:
+                        return _stop_reply(api_mode, "Research session finished.")
+                    remaining = engine.remaining(run_id)
+                    if not remaining and not engine.is_current(run_id):
+                        bounded = "control"
+                    elif external or (count_result is not None and counted is None):
+                        bounded = "unsupported"
+                    else:
+                        bounded = _bounded(request, remaining, api_mode, route, store.get("wire_receipt"), counted)
+                    if count_result is not None:
+                        store.log("request.counted", {"run": run_id, **count_result})
+                    if isinstance(bounded, str):
+                        store.log("request.stopped", {"run": run_id, "wire": api_mode, "reason": bounded})
                         return _stop_reply(api_mode)
-                    bounded = _bounded(request, engine.remaining(run_id), api_mode)
-                    if bounded is None:
-                        store.log("request.stopped", {"run": run_id, "wire": api_mode,
-                                                      "reason": "budget, control or unsupported transport"})
-                        return _stop_reply(api_mode)
-                    body, bound = bounded
+                    body, bound, signature = bounded
                     engine.reserve(run_id, bound)
-                    store.db.execute("INSERT INTO api_attempts(run_id,request_id,bound) VALUES(?,?,?)",
-                                     (run_id, api_request_id, bound))
+                    attempt = store.db.execute("INSERT INTO api_attempts(run_id,request_id,bound) VALUES(?,?,?)",
+                                               (run_id, api_request_id, bound))
+                    if signature:
+                        store.set("wire_request", {"attempt": attempt.lastrowid, **signature})
         except Exception:
             # An escaping exception makes Hermes invoke the *unmodified* downstream
             # provider. Preserve the admission boundary and surface the underlying error.
@@ -212,11 +294,16 @@ def register(ctx):
             engine = Engine(store, policy(store))
             with store.transaction():
                 run_id = bound_run(ctx, store, session_id, task_id)
-                row = store.db.execute("SELECT id,bound FROM api_attempts WHERE run_id=? AND request_id=? "
-                                       "AND settled=0 ORDER BY id DESC LIMIT 1", (run_id, api_request_id)).fetchone()
-                if row:
+                # Hermes uses one logical request ID across retries. Only the last attempt
+                # can close it; replaying its receipt must preserve older unknown charges.
+                row = store.db.execute("SELECT id,bound,settled FROM api_attempts WHERE run_id=? AND request_id=? "
+                                       "ORDER BY id DESC LIMIT 1", (run_id, api_request_id)).fetchone()
+                if row and not row["settled"]:
                     engine.settle(run_id, row["bound"], usage["total_tokens"], usage.get("cost_usd"))
                     store.db.execute("UPDATE api_attempts SET settled=1 WHERE id=?", (row["id"],))
+                    pending = store.get("wire_request")
+                    if pending and pending["attempt"] == row["id"] and usage.get("prompt_tokens", 0) > 0:
+                        store.set("wire_receipt", {**pending, "prompt_tokens": usage["prompt_tokens"]})
 
     def before_auxiliary(*, session_id="", task_id="", api_request_id="", started_at=0,
                          request_messages=(), system_prompt="", max_tokens=None, aux_task="", **kwargs):

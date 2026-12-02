@@ -266,6 +266,10 @@ class Engine:
                     new += 1
                     if baseline:
                         self._pulse(title + " " + summary[:2048], name, 20.0, now)
+                elif summary:
+                    # Refresh entries cached before Atom content was ingested, without a second pulse.
+                    self.db.execute("UPDATE feed_entries SET summary=? WHERE source=? AND entry_id=? AND summary=''",
+                                    (summary[:2048], name, entry_id))
             pending = bool(baseline and (feed["pending"] or (new and source.high)))
             self.db.execute("UPDATE feeds SET baseline=1,observed=?,pending=? WHERE name=?",
                             (now, int(pending), name))
@@ -276,7 +280,7 @@ class Engine:
         rows = self.db.execute(
             "SELECT e.* FROM feed_entries e JOIN feeds f ON f.name=e.source WHERE f.enabled=1 "
             "AND (instr(lower(e.title),lower(?)) OR instr(lower(e.source),lower(?)) OR instr(lower(e.summary),lower(?))) "
-            "ORDER BY seen_at DESC, e.rowid DESC LIMIT ?", (query, query, query, min(max(1, limit), 30))
+            "ORDER BY seen_at DESC, e.rowid ASC LIMIT ?", (query, query, query, min(max(1, limit), 30))
         )
         return [dict(r) for r in rows]
 

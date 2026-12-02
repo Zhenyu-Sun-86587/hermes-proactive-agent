@@ -10,6 +10,21 @@ from .store import Store
 LOCAL = {"local", "cli", "tui", "desktop", "acp"}
 
 
+def search_result_hook(ctx):
+    """Keep web citations and backend provenance within the worker's transcript budget."""
+    def transform(*, tool_name, result, **kwargs):
+        if tool_name != "web_search" or ctx.get_config("role", "user") != "autonomous":
+            return
+        response = json.loads(result)
+        if response.get("success"):
+            for hit in response["data"]["web"]:
+                snippet = hit["description"]
+                if len(snippet) > 400:
+                    hit["description"] = snippet[:400] + "…"
+            return json.dumps(response, ensure_ascii=False)
+    return transform
+
+
 def user_store(ctx):
     from plugins.plugin_storage import plugin_data_dir
     if ctx.get_config("role", "user") != "user":
@@ -201,17 +216,28 @@ def pair(store, ctx, args):
 def cli(ctx, args):
     from . import runner
     if args.action == "init-worker":
-        from hermes_cli.config import save_config
+        from hermes_cli.config import load_config_readonly, save_config
         from hermes_constants import get_hermes_home
+        from .tracks import deepseek_review_task
         home = get_hermes_home()
         if home.parent.name != "profiles" or ctx.profile_name == args.peer:
             raise ValueError("init-worker requires a dedicated named Profile B distinct from --peer")
         # Hermes defers external tools by default. Put the four selected schemas directly
         # in the model's tool list, and keep autonomous model calls on the two budgeted tracks.
+        auxiliary = {"title_generation": {"model_upgrade_enabled": False},
+                     "background_review": {"enabled": False}}
+        task = deepseek_review_task(load_config_readonly())
+        if task is not None:
+            # Hermes forwards extra_body to DeepSeek, but drops the ordinary
+            # max_tokens argument. Keep the wire cap in the task's public config.
+            extra = dict(task.get("extra_body") or {})
+            extra.setdefault("max_tokens", 1500)
+            if not task.get("reasoning_effort") and "reasoning" not in extra:
+                extra.setdefault("thinking", {"type": "disabled"})
+            auxiliary["proactive_housekeeping"] = {"extra_body": extra}
         save_config({
             "tools": {"tool_search": {"enabled": "off"}},
-            "auxiliary": {"title_generation": {"model_upgrade_enabled": False},
-                          "background_review": {"enabled": False}},
+            "auxiliary": auxiliary,
             "memory": {"nudge_interval": 0},
             "compression": {"enabled": False},
             "plugins": {"entries": {"proactive-agent": {"settings": {

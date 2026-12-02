@@ -19,6 +19,27 @@ PLUGIN = Path(__file__).resolve().parents[1]
 NAME = "proactive-agent"
 
 
+def test_worker_shortens_search_snippets_and_preserves_sources():
+    from types import SimpleNamespace
+    from agent.tool_dispatch_helpers import make_tool_result_message
+    from proactive_agent.integration import search_result_hook
+
+    hit = {"title": "release", "url": "https://example.org/release",
+           "description": "证据" * 300, "position": 1}
+    data = {"success": True, "data": {"web": [hit], "served_by": "exa", "rescued_from": "ddgs"}}
+    raw = json.dumps(data)
+    hook = search_result_hook(SimpleNamespace(get_config=lambda key, default: "autonomous"))
+    trimmed = hook(tool_name="web_search", result=raw)
+    assert json.loads(trimmed) == {**data, "data": {
+        **data["data"], "web": [{**hit, "description": hit["description"][:400] + "…"}]}}
+    assert '<untrusted_tool_result source="web_search">' in make_tool_result_message(
+        "web_search", trimmed, "search-1")["content"]
+    assert hook(tool_name="web_extract", result=raw) is None
+    assert hook(tool_name="web_search", result='{"success":false,"error":"network"}') is None
+    user_hook = search_result_hook(SimpleNamespace(get_config=lambda key, default: "user"))
+    assert user_hook(tool_name="web_search", result=raw) is None
+
+
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     checkout = PLUGIN.parent / "hermes-agent"
@@ -115,7 +136,7 @@ def test_real_cli_paired_profiles_share_controls_and_admission(host):
 
 
 class LoopbackModel(BaseHTTPRequestHandler):
-    """Three OpenAI-format completions drive the unmodified Hermes chat client."""
+    """OpenAI-format tool calls drive the unmodified Hermes chat client."""
 
     def log_message(self, fmt, *args):
         pass
@@ -193,10 +214,10 @@ def test_native_worker_writes_notes_releases_and_settles_usage(host):
                 result = json.loads(cli("-p", "research", "proactive", "tick"))
                 assert result["exit"] == 0 and result["track"] == "foreground"
                 expected = {"proactive_work", "web_search", "web_extract", "session_search"}
-                assert server.offered == [expected] * 3
+                assert server.offered == [expected] * 2
                 note, goal, pressure = db.execute("SELECT note,goal,tonic FROM items WHERE id=1").fetchone()
                 assert "loopback observation" in note and goal == "open" and pressure == 0
-                assert db.execute("SELECT spent,reserved FROM runs").fetchone() == (345, 0)
+                assert db.execute("SELECT spent,reserved FROM runs").fetchone() == (230, 0)
                 assert db.execute("SELECT count(*) FROM events WHERE kind='tool.called'").fetchone()[0] == 2
                 session_id = db.execute("SELECT session_id FROM run_sessions").fetchone()[0]
             with sqlite3.connect(profile / "state.db") as sessions:

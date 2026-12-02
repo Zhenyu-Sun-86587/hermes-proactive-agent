@@ -102,6 +102,18 @@ def test_parse_atom_and_rss_and_record_fetch_failures(engine):
     assert len(calls) == 2
 
 
+def test_release_content_backfill_preserves_feed_order_and_does_not_wake(engine):
+    feed = b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>stable</id><title>v2</title>' \
+           b'<content type="html">&lt;p&gt;patch&lt;/p&gt;</content></entry><entry><id>rc</id>' \
+           b'<title>v2-rc</title><summary>preview</summary></entry></feed>'
+    entries = list(parse_feed(feed))
+    engine.ingest("hermes-releases", [(*e[:3], "") for e in entries], 0)
+    engine.ingest("hermes-releases", entries, 60)
+    results = engine.entries("hermes-releases")
+    assert [(e["title"], e["summary"]) for e in results] == [("v2", "<p>patch</p>"), ("v2-rc", "preview")]
+    assert engine.tick(60, draw=1) is None
+
+
 def test_report_reserve_and_request_inflight_at_pause(engine):
     e = Engine(engine.store, replace(engine.policy, cycle_tokens=100, run_tokens=100, reserve_tokens=20), now=0)
     full(e)

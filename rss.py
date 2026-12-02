@@ -27,7 +27,7 @@ def parse_feed(payload):
             link = next((el.get("href", "") for el in entry.findall("{*}link")
                          if el.get("rel", "alternate") == "alternate"), "")
             yield (entry.findtext("{*}id"), entry.findtext("{*}title", ""),
-                   link, entry.findtext("{*}summary", ""))
+                   link, entry.findtext("{*}summary") or entry.findtext("{*}content", ""))
     elif root.tag == "rss":
         for item in root.findall("./channel/item"):
             link = item.findtext("link", "")

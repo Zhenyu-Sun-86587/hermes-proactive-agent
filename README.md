@@ -19,7 +19,7 @@ hermes -p default proactive configure --timezone Asia/Shanghai --quiet-start 22 
 hermes -p research proactive run
 ```
 
-在 B 上配置可用模型和 Web 搜索后端。B 的 `init-worker` 保留现有模型设置，配置主动角色，关闭工具延迟加载、自动模型标题、后台记忆评审和上下文压缩，让本轮搜索、研究工具直接出现在模型的工具列表中。使用 Hermes 默认的进程内插件加载模式。如已运行 Gateway，请重载插件及配置。调度器是独立、可由进程管理器托管的前台进程，默认每 60 秒评估一次。单步调试可用 `hermes -p research proactive tick`。用系统定时器调用 `tick` 时，将 B 的插件设置 `tick_seconds` 设为实际调度间隔，供程序识别停机空窗。
+先为 B 配置模型及 Web 搜索后端，再运行 `init-worker`。已有 B 升级插件或将内务模型切换到 DeepSeek 后，重新执行 `hermes -p research proactive init-worker --peer default`，为内务任务设置原生输出上限（默认 1500 tokens）。B 的 `init-worker` 保留现有模型设置，配置主动角色，关闭工具延迟加载、自动模型标题、后台记忆评审和上下文压缩，让本轮搜索、研究工具直接出现在模型的工具列表中。使用 Hermes 默认的进程内插件加载模式。如已运行 Gateway，请重载插件及配置。调度器是独立、可由进程管理器托管的前台进程，默认每 60 秒评估一次。单步调试可用 `hermes -p research proactive tick`。用系统定时器调用 `tick` 时，将 B 的插件设置 `tick_seconds` 设为实际调度间隔，供程序识别停机空窗。
 
 配对后默认进入观察模式，研究仍会消耗 B 的模型预算。要启用实发，在 A 上把收件目标绑定为本人已有的私聊。下面的数字需替换为自己的 ID。每次重新配对都会回到观察模式。
 
@@ -65,6 +65,8 @@ hermes -p default proactive configure --delivery live
 B 需要使用 Hermes 自己执行工具循环的模型路由。本地端点集成测试走 Chat Completions。由外部 agent 自行执行工具的后端绕过 Hermes 执行钩子，B 会拒绝这类路由。
 
 前台通过原生工具集和 `pre_tool_call` 双重约束执行。主推理请求由 `llm_execution` 预扣输入及输出额度，`post_api_request` 收到实际用量后核销。进程中断或提供方未返回用量时保留预扣。成本取决于宿主是否返回价格。额外开启的 Hermes 辅助任务通过 `post_auxiliary_call` 接收账单，宿主只为这类调用提供观察钩子。基线运行请保持 `init-worker` 的 B 配置。
+
+同一轮次、模型路由、工具配置和消息前缀完全匹配时，后续请求复用实际输入回执，仅对新增消息按字节估算。使用 DeepSeek 官方 Anthropic Messages 路由时，若本地估算超过余额，可用官方 `count_tokens` 核对实际输入后再决定是否放行。模型提交 `finish` 后直接结束本轮收费调用。无未结预扣的正常预算熔断会使 `tick` 返回 0，并在结果中给出 `reason=budget`。
 
 状态与 Markdown 格式研究笔记保存在 A 的 `plugin-data/proactive-agent/data.db`。兴趣与复核知识分别写入同目录的 `interests.md`、`knowledge.md`。完整活动回放可查询 `events`，原生前台会话保存在 B 的会话库中。
 

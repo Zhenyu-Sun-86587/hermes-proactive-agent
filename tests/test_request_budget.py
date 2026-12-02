@@ -55,6 +55,40 @@ def test_native_request_reservation_and_late_invoice(callbacks):
     assert engine.snapshot()["budget"]["spent"] == 60
     assert execute(**request).choices[0].message.content
     assert len(calls) == 1
+    assert engine.store.events_since(0)[-1]["detail"]["reason"] == "control"
+
+
+@pytest.mark.parametrize("change", ["none", "prefix", "model", "provider", "base_url", "wire", "tools"])
+def test_only_identical_invoiced_history_reuses_provider_input_count(callbacks, change):
+    handles, engine, run = callbacks
+    messages = [{"role": "user", "content": "历史" * 1100}]
+    body = {"messages": messages, "tools": []}
+    route = dict(api_mode="chat_completions", provider="deepseek", base_url="https://api.deepseek.com/v1",
+                 model="deepseek-flash", session_id="worker-session")
+    calls = []
+    execute = handles["llm_execution"]
+    execute(request=body, next_call=calls.append, api_request_id="first", **route)
+    assert len(calls) == 1
+    handles["post_api_request"](usage={"prompt_tokens": 1600, "total_tokens": 1630},
+                                api_request_id="first", session_id="worker-session")
+    # 3k remain: enough for 1,600 measured input tokens and the new message,
+    # insufficient for the original 6,600+ bytes without a matching receipt.
+    engine.db.execute("UPDATE runs SET token_limit=? WHERE id=?", (4630, run.id))
+    body["messages"] = [*messages, {"role": "assistant", "content": "新增"}]
+    if change == "prefix":
+        body["messages"][0] = {**messages[0], "content": "替" + messages[0]["content"][1:]}
+    elif change == "wire":
+        route["api_mode"] = "anthropic_messages"
+    elif change == "tools":
+        body["tools"] = [{"type": "function", "name": "different"}]
+    elif change in ("provider", "base_url", "model"):
+        route[change] += "-different"
+    execute(request=body, next_call=calls.append, api_request_id="second", **route)
+    assert len(calls) == (2 if change == "none" else 1)
+    if change == "none":
+        cap = calls[-1]["max_completion_tokens"]
+        assert 64 <= cap < 3000 - 1600
+        assert engine.remaining(run.id) == 0
 
 
 def test_off_profile_history_and_mutation_blocked(callbacks):
@@ -78,6 +112,87 @@ def test_large_request_is_ended_before_network(callbacks):
                                      next_call=provider, api_mode="codex_responses",
                                      session_id="worker-session", api_request_id="R")
     assert reply.output_text and e.snapshot()["budget"]["spent"] == 0
+    assert e.store.events_since(0)[-1]["detail"]["reason"] == "budget"
+
+
+def test_provider_timeout_preserves_reservation_without_budget_stop(callbacks):
+    handles, engine, run = callbacks
+    def timeout(_):
+        raise TimeoutError("missing provider receipt")
+    with pytest.raises(TimeoutError):
+        handles["llm_execution"](request={"messages": [{"role": "user", "content": "hello"}]},
+                                 next_call=timeout, api_mode="chat_completions",
+                                 session_id="worker-session", api_request_id="timeout")
+    assert engine.db.execute("SELECT reserved FROM runs WHERE id=?", (run.id,)).fetchone()[0] > 0
+    assert not any(event["kind"] == "request.stopped" for event in engine.store.events_since(0))
+
+
+def test_replayed_retry_receipt_does_not_settle_unanswered_attempt(callbacks):
+    handles, engine, run = callbacks
+    args = dict(request={"messages": [{"role": "user", "content": "hello"}]}, api_mode="chat_completions",
+                session_id="worker-session", api_request_id="same-logical-request")
+    def timeout(_):
+        raise TimeoutError("missing provider receipt")
+    with pytest.raises(TimeoutError):
+        handles["llm_execution"](next_call=timeout, **args)
+    unknown = engine.db.execute("SELECT reserved FROM runs WHERE id=?", (run.id,)).fetchone()[0]
+    handles["llm_execution"](next_call=lambda body: None, **args)
+    for _ in range(2):
+        handles["post_api_request"](usage={"prompt_tokens": 30, "total_tokens": 40},
+                                    session_id=args["session_id"], api_request_id=args["api_request_id"])
+        charges = engine.db.execute("SELECT spent,reserved FROM runs WHERE id=?", (run.id,)).fetchone()
+        assert tuple(charges) == (unknown + 40, unknown)
+    assert [r[0] for r in engine.db.execute("SELECT settled FROM api_attempts ORDER BY id")] == [0, 1]
+
+
+@pytest.mark.parametrize("case", ["ok", "pause", "shrink", "error", "unknown", "other-host", "other-wire"])
+def test_official_deepseek_count_and_readmission(callbacks, monkeypatch, case):
+    import httpx
+    from hermes_cli import config
+    from proactive_agent import hooks
+
+    handles, engine, run = callbacks
+    engine.db.execute("UPDATE runs SET token_limit=1800 WHERE id=?", (run.id,))
+    request = {"model": "deepseek-flash", "system": "system " * 800, "max_tokens": 1400,
+               "messages": [{"role": "user", "content": "q"}],
+               "extra_body": {"messages": [{"role": "user", "content": "override"}], "max_tokens": 99999}}
+    if case == "unknown":
+        request["extra_body"]["unrecognized_context"] = True
+    counts, calls = [], []
+    monkeypatch.setattr(config, "get_env_value", lambda name: "test-credential" if name == "DEEPSEEK_API_KEY" else None)
+    def count(url, **kwargs):
+        counts.append(url)
+        assert url == "https://api.deepseek.com/anthropic/v1/messages/count_tokens"
+        assert not kwargs["follow_redirects"]
+        assert kwargs["json"] == {"model": request["model"], "messages": request["extra_body"]["messages"],
+                                  "system": request["system"]}
+        # The independent writer succeeds during network I/O.
+        if case == "pause":
+            engine.store.control("pause")
+        if case == "shrink":
+            engine.db.execute("UPDATE runs SET token_limit=700 WHERE id=?", (run.id,))
+        return httpx.Response(503 if case == "error" else 200, request=httpx.Request("POST", url),
+                              json={"input_tokens": 500})
+    monkeypatch.setattr(httpx, "post", count)
+    mode = "chat_completions" if case == "other-wire" else "anthropic_messages"
+    base_url = hooks.DEEPSEEK_ANTHROPIC + (".invalid" if case == "other-host" else "")
+    handles["llm_execution"](request=request, next_call=calls.append, api_mode=mode, session_id="worker-session",
+                             api_request_id="counted", base_url=base_url, provider="deepseek", model="deepseek-flash")
+    assert len(counts) == int(case in ("ok", "pause", "shrink", "error"))
+    assert len(calls) == int(case == "ok")
+    diagnostics = [{k: v for k, v in e["detail"].items() if k != "run"}
+                   for e in engine.store.events_since(0) if e["kind"] == "request.counted"]
+    if case == "error":
+        assert diagnostics == [{"input_tokens": None, "error": "HTTPStatusError", "status": 503}]
+    elif case == "unknown":
+        assert diagnostics == [{"input_tokens": None, "error": "request_fields",
+                                "unknown": ["unrecognized_context"], "missing": []}]
+    if case == "ok":
+        assert calls[0]["max_tokens"] == 1800 - 500 - 256
+        assert "max_tokens" not in calls[0]["extra_body"]
+        assert engine.remaining(run.id) == 0
+    else:
+        assert engine.db.execute("SELECT count(*) FROM api_attempts").fetchone()[0] == 0
 
 
 def test_profile_rejects_external_agent_primary_and_fallback(callbacks):
@@ -99,6 +214,7 @@ def test_hosted_connector_cannot_bypass_tool_gate(callbacks):
                                      next_call=provider, api_mode="codex_responses",
                                      session_id="worker-session", api_request_id="R")
     assert reply.output and e.snapshot()["budget"]["spent"] == 0
+    assert e.store.events_since(0)[-1]["detail"]["reason"] == "unsupported"
 
 
 def test_auxiliary_reservation_and_settlement(callbacks):
