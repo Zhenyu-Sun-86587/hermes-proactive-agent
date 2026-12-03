@@ -4,9 +4,6 @@ from types import SimpleNamespace
 
 import pytest
 from hermes_cli.plugins_context import PluginContext
-from persistence.conversation.messages import NewMessage
-from persistence.conversation.sessions import NewSession
-from persistence_assembly import open_persistence, profile_scope
 
 from proactive_agent import tracks
 from proactive_agent.engine import Engine, Policy
@@ -102,34 +99,6 @@ def run(track):
     return SimpleNamespace(id="wake", track=track, since=0, reasons=["period"])
 
 
-def test_peer_window_real_read_only(tmp_path, monkeypatch):
-    home = tmp_path / "a"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    assert tracks.conversation_window(home, 0) == []
-    assert not (home / "state.db").exists()
-    now = time.time()
-    with open_persistence(profile_scope(home=home)) as peer:
-        peer.sessions.create(NewSession("user-chat", "cli"))
-        peer.sessions.create(NewSession("automatic", "cron"))
-        peer.sessions.create(NewSession("unbound", "telegram", chat_type="dm", chat_id="99"))
-        peer.sessions.create(NewSession("bound", "telegram", chat_type="dm", chat_id="10"))
-        peer.messages.append("unbound", NewMessage("user", "other DM", timestamp=now))
-        peer.messages.append("bound", NewMessage("user", "my DM", timestamp=now))
-        peer.messages.append("automatic", NewMessage("user", "cron prompt", timestamp=now))
-        for row in (NewMessage("user", "old", timestamp=now-20),
-                    NewMessage("user", "fresh", timestamp=now-5),
-                    NewMessage("user", "plugin signal", timestamp=now-5,
-                               display_kind="internal_notification"),
-                    NewMessage("tool", "secret tool bytes", timestamp=now-4),
-                    NewMessage("assistant", "reply", timestamp=now-3, reasoning="private")):
-            peer.messages.append("user-chat", row)
-    rows = tracks.conversation_window(home, now-10)
-    assert [(r["role"], r["text"]) for r in rows] == [("user", "fresh"), ("assistant", "reply")]
-    paired = tracks.conversation_window(home, now-10, delivery_target="telegram:10")
-    assert [r["text"] for r in paired] == ["fresh", "reply", "my DM"]
-
-
 def admitted(store):
     engine = Engine(store, Policy(quiet_start=0, quiet_end=0))
     item = store.create_item("Release", is_user_responsibility=True)
@@ -140,13 +109,21 @@ def admitted(store):
 
 
 def test_fresh_foreground_research_append_finish(tmp_path):
-    with Store(tmp_path) as store:
+    from proactive_agent import memory_sync
+    with Store(tmp_path / "plugin-data/proactive-agent") as store:
         item, engine, run = admitted(store)
+        (tmp_path / "memories").mkdir()
+        (tmp_path / "memories/USER.md").write_text("default private text")
+        memory_sync.memory_write(store, "USER.md", "worker profile")
+        memory_sync.push_sync(store, engine, "immediate context")
         engine.ingest("hermes-releases", [("release-1", "Release v1", "https://example.org", "summary")])
         store.append_note(item, "- [finding] Already verified Release v1")
-        text = tracks.foreground_prompt(ctx([]), store, engine, run, tmp_path)
+        text = tracks.foreground_prompt(ctx([]), store, engine, run)
         assert "proactive_work" in text and "Release" in text
         context = json.loads(text.split("Context records:\n")[1])
+        assert "default private text" not in text
+        assert context["memory"]["USER.md"] == "worker profile"
+        assert context["sync_inbox"] == ["immediate context"]
         assert context["recent_target_records"][str(item)] == ["- [finding] Already verified Release v1"]
         for args in [{"action": "search", "query": "Release"},
                      {"action": "idea", "text": "Compare two build logs"},
@@ -181,7 +158,7 @@ def test_stopped_review_accounts_but_cannot_write(tmp_path):
         engine = Budget(store)
         model = ctx([{"knowledge": "stale"}], lambda: store.control("stop"))
         with pytest.raises(ValueError, match="stopped"):
-            tracks.run_track(model, store, engine, run("housekeeping"), tmp_path, None)
+            tracks.run_track(model, store, engine, run("housekeeping"), None)
         assert tracks.read_digest(store, "knowledge") == ""
         assert engine.spent == 123
 
@@ -189,11 +166,11 @@ def test_stopped_review_accounts_but_cannot_write(tmp_path):
 @pytest.mark.parametrize(("quiet", "success", "advanced"),
                          [(True, True, False), (False, False, False), (False, True, True)])
 def test_housekeeping_interest_provenance_compaction_and_report(tmp_path, quiet, success, advanced):
-    home = tmp_path / "a"
+    home = tmp_path / "profiles/proactive"
     (home / "memories").mkdir(parents=True)
     native = home / "memories" / "USER.md"
     native.write_text("I read astronomy papers")
-    with Store(tmp_path / "shared") as store:
+    with Store(tmp_path / "plugin-data/shared") as store:
         engine = Budget(store)
         engine.quiet = quiet
         item = store.create_item("Stars", is_user_responsibility=True)
@@ -213,7 +190,7 @@ def test_housekeeping_interest_provenance_compaction_and_report(tmp_path, quiet,
                 store.set("last_report_at", cutoff)
             return success
         model = ctx([reply, {"report": "Recent observations"}])
-        tracks.run_track(model, store, engine, run("housekeeping"), home, deliver)
+        tracks.run_track(model, store, engine, run("housekeeping"), deliver)
         assert model.llm.calls[0]["json_schema"] == tracks.REVIEW_SCHEMA
         assert ("Astronomy" in tracks.read_digest(store, "interests") and
                 "Football" not in tracks.read_digest(store, "interests"))
@@ -271,7 +248,7 @@ def test_delivered_history_is_excluded_from_the_period_report_request(tmp_path):
         model = ctx([{"interests": [], "knowledge": "", "compact": "", "discard_ideas": [], "language": "en"},
                      {"report": "Current finding"}])
         sent = []
-        tracks.run_track(model, store, Budget(store), run("housekeeping"), tmp_path,
+        tracks.run_track(model, store, Budget(store), run("housekeeping"),
                          lambda message, cutoff: sent.append(message))
         review, report = model.llm.calls
         assert "previous-window-digest" in review["input"][0]["text"]
@@ -290,7 +267,7 @@ def test_old_obligation_stays_in_report_after_slot_promotion_and_paging(tmp_path
         engine = Budget(store)
         model = ctx([{"interests": [], "knowledge": "", "compact": "", "discard_ideas": [],
                       "language": "en"}, {"report": ""}])
-        tracks.run_track(model, store, engine, run("housekeeping"), tmp_path, None)
+        tracks.run_track(model, store, engine, run("housekeeping"), None)
         payload = json.loads(model.llm.calls[1]["input"][0]["text"])
         assert payload["stale_count"] == len(ids)
         assert item_id in [i["id"] for i in tracks._responsibilities(store, 12)["items"]]
@@ -314,7 +291,7 @@ def test_owner_mentions_refresh_stale_obligations_without_reactivating_paused_it
         assert store.item(ids["global-pause"])["phasic"] == 0
 
         model = ctx([{"interests": [], "knowledge": "", "compact": "", "discard_ideas": [], "language": "en"}, {"report": ""}])
-        tracks.run_track(model, store, Budget(store), run("housekeeping"), tmp_path, None)
+        tracks.run_track(model, store, Budget(store), run("housekeeping"), None)
         payload = json.loads(model.llm.calls[1]["input"][0]["text"])
         assert {i["id"] for i in payload["stale_responsibilities"]} == {ids["feed-only"], ids["unseen"]}
 
@@ -332,7 +309,7 @@ def test_structured_review_reconciles_real_engine_unknown_cost(tmp_path):
                 parsed = {"report": ""} if kwargs["json_schema"] == tracks.REPORT_SCHEMA else result
                 return SimpleNamespace(parsed=parsed, usage=SimpleNamespace(total_tokens=20, cost_usd=None))
         model = SimpleNamespace(llm=Reviewer(), redact_text=lambda text, force: text)
-        labels = tracks.run_track(model, store, engine, session, tmp_path, None)
+        labels = tracks.run_track(model, store, engine, session, None)
         engine.finish(session.id, labels)
         events = store.events_since(0)
         assert [e["detail"]["cost"] for e in events if e["kind"] == "usage"] == [None, None]

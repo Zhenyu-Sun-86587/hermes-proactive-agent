@@ -13,8 +13,8 @@ from .control import policy
 from .engine import Engine
 
 
-TOOLSETS = "web,session_search,proactive_worker"
-ALLOWED = {"proactive_work", "web_search", "web_extract", "session_search"}
+TOOLSETS = "web,session_search,memory,proactive_worker"
+ALLOWED = {"proactive_work", "web_search", "web_extract", "session_search", "memory", "fact_store", "fact_feedback"}
 RUN_HEADER = re.compile(r"PROACTIVE_RUN ([0-9a-f]{32})(?:\n|$)")
 NATIVE_WIRES = {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"}
 DEEPSEEK_ANTHROPIC = "https://api.deepseek.com/anthropic"
@@ -248,7 +248,7 @@ def register(ctx):
         if not worker():
             return
         if tool_name not in ALLOWED:
-            return _blocked("Tool outside the proactive worker's read-only toolset")
+            return _blocked("Tool outside the proactive worker's allowed toolset")
         if tool_name == "session_search" and (args.get("profile") or "/" in str(args.get("session_id", ""))):
             return _blocked("Only this worker profile's sessions are available")
         with worker_store(ctx) as store:

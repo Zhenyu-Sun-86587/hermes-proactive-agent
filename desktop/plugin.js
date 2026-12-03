@@ -498,8 +498,7 @@ function Items({ data, request, mutate }) {
     }), !data[tab].length && empty('此分组暂无事项。'));
 }
 
-const syncFields = [['sync_default_memory', '只读同步 default 记忆'], ['sync_default_conversation', '只读同步 default 近期对话'],
-  ['share_knowledge_to_default', '在 default 引用复核知识']];
+const cronTemplate = '使用 proactive_manage 将本轮新增且允许共享的用户动态整理为 push_sync，包含 summary、topics、ideas、memory_notes 和真实的 last_user_active_at（带时区）。没有新增动态时跳过投递。用 export_since(since=上次成功保存的 cursor, ack=false) 读取全部变更，首次使用 since=0。复核事项笔记、摘要、记忆和 facts，去重后将有依据的结论写入主 Agent 记忆；成功后保存返回的 cursor 供下次使用。失败时保留旧游标重试。';
 const policyFields = [
   ['timezone', '调度时区'], ['quiet_start', '勿扰开始（小时）', 0, 23], ['quiet_end', '勿扰结束（小时）', 0, 23],
   ['max_messages', '24h 消息上限', 0], ['refractory_seconds', '不应期（秒）', 1],
@@ -520,7 +519,6 @@ function SetupWizard({ data, mutate, writing }) {
     const values = new FormData(event.currentTarget);
     const body = {
       inherit_default_model: inherit,
-      sync: Object.fromEntries(syncFields.map(([key]) => [key, values.has(key)])),
       delivery: { delivery_target: values.get('delivery_target').trim() || null, dry_run: dryRun },
       policy: Object.fromEntries(setupPolicyFields.map(([key]) =>
         [key, key === 'timezone' ? values.get(key).trim() : Number(values.get(key))])),
@@ -534,7 +532,7 @@ function SetupWizard({ data, mutate, writing }) {
   }
   return h('section', { className: 'pa-setup pa-card', 'aria-label': '初始化主动调度' },
     area('pa-intro', h('h2', null, '启用主动调度'),
-      h('p', null, '将自动创建唯一专属 proactive 智能体。日常对话继续留在 default，后台研究和事项跟进由 proactive 完成。'),
+      h('p', null, '将自动创建唯一专属 proactive 智能体。初始化默认继承 default 模型，并一次性复制 USER.md、MEMORY.md 与 fact_store（memory_store.db）快照。default 会话不挂载同步 Hook。'),
       area('pa-route', muted('default 的 Provider / 模型'),
         h('strong', null, [setup.default_provider || '默认 Provider', setup.default_model || '默认模型'].join(' / ')))),
     h('form', { onSubmit: apply, className: 'pa-setup-form' },
@@ -542,8 +540,6 @@ function SetupWizard({ data, mutate, writing }) {
         h('input', { type: 'checkbox', checked: inherit, onChange: e => setInherit(e.target.checked) })),
       !inherit && area('pa-grid', field('Provider', h('input', { name: 'provider', placeholder: '自动选择', defaultValue: setup.default_provider || '' })),
         field('模型', h('input', { name: 'model', required: true, defaultValue: setup.default_model || '' }))),
-      ...syncFields.map(([key, label]) => h('label', { key, className: 'pa-switch' }, label,
-        h('input', { type: 'checkbox', name: key, defaultChecked: setup[key] }))),
       field('default 私聊推送目标', h('input', { name: 'delivery_target', list: 'pa-setup-targets', defaultValue: defaultTarget,
         placeholder: dryRun ? '选择或输入，观察模式下可留空' : '选择或输入私聊目标', required: !dryRun })),
       h('datalist', { id: 'pa-setup-targets' }, ...delivery.available_targets.map(t => h('option', { key: t, value: t }))),
@@ -611,8 +607,12 @@ function Settings({ data, mutate }) {
     muted('proactive 当前使用 · ' + ([data.setup.worker_provider, data.setup.worker_model].filter(Boolean).join(' / ') || '默认模型')),
     area('pa-actions', button('重新同步 default 配置到 proactive',
       () => mutate('/setup', 'POST', { inherit_default_model: true }, '已同步 default 配置'))),
-    h('h3', null, 'default 记忆与对话'), ...syncFields.map(([key, label]) => h('div', { key },
-      toggle(label, data.setup[key], checked => save({ sync: { [key]: checked } })))),
+    area('pa-card', h('h3', null, '记忆继承与外部同步'),
+      muted('上次继承 ' + stamp(data.last_memory_inherit_at)),
+      button('从 default 继承记忆快照', () => mutate('/inherit-memory', 'POST', {}, '已继承记忆快照')),
+      muted('待整合 ' + data.sync_inbox.pending_count + ' 条 · 已整合 ' + data.sync_inbox.consumed_count +
+        ' 条 · 最近投递 ' + stamp(data.sync_inbox.last_pushed_at)),
+      h('details', null, h('summary', null, '主 Agent Cron 双向同步提示词模板'), h('p', null, cronTemplate))),
     h('h3', null, '内置 RSS 源'), ...Object.entries(data.sources).map(([key, source]) =>
       h('div', { key, className: 'pa-source' },
         toggle(key, source.enabled, checked => save({ sources: { [key]: checked } })),

@@ -17,7 +17,7 @@ Hermes 在专属的 `proactive` Profile 中研究交办事项、记录发现，�
 
 面板会创建唯一的 `proactive` Profile，安装 Gateway 启动 Hook，并在当前进程已连接 Gateway 事件循环时立即启动心跳。若面板提示需要重启，请启动或重启一次 Gateway。在「推送与配置」中可重新同步 `default` 的配置和凭据到同一个 Profile。
 
-向导默认继承 `default` 的模型、Provider、Web 搜索设置和 `.env`，也可单独指定模型。三个开关分别控制只读访问 `memories/USER.md` 和 `MEMORY.md`、读取近期本地或绑定私聊的对话，以及将复核后的知识摘要带回日常会话。推送目标来自默认数据卷 `$HERMES_HOME/channel_directory.json` 中的私聊。初始为观察模式，研究仍受模型预算约束。重复运行向导可调整配置。
+向导默认继承 `default` 的模型、Provider、Web 搜索设置和 `.env`，也可单独指定模型。初始化时复制 default 的分层 Markdown 与 fact_store 快照。推送目标来自默认数据卷 `$HERMES_HOME/channel_directory.json` 中的私聊。初始为观察模式，研究仍受模型预算约束。重复运行向导可调整配置。
 
 无界面的 VPS/Docker 可通过 CLI 安装并运行同一套初始化逻辑。`hermes proactive setup` 提供交互向导，添加 `--yes` 可非交互执行。
 
@@ -56,7 +56,7 @@ hermes gateway
 
 ```bash
 hermes proactive configure --delivery-target telegram:123456789 --delivery live
-hermes proactive configure --no-sync-default-conversation --delivery dry-run
+hermes proactive configure --delivery dry-run
 hermes proactive status
 hermes -p proactive proactive note 1
 ```
@@ -77,3 +77,21 @@ hermes -p proactive proactive note 1
 PROACTIVE_TEST_CHAT=1 python -m pytest proactive-agent/tests
 hermes plugins validate ./proactive-agent
 ```
+
+## 记忆继承与外部同步
+
+default 会话没有同步 Hook。首次初始化或手动继承时，插件递归复制 memories 下的 Markdown（包括 USER.md、MEMORY.md），通过 SQLite 在线备份复制 memory_store.db，并将记忆提供方配置指向 proactive 的独立数据。重复初始化只刷新运行配置。前台研究和内务只读取 proactive 的记忆、研究笔记与收件箱。投递后前台可立即看到摘要，内务在距上次内务至少 15 分钟时可由待整合条目触发。
+
+下表 REST 路径均相对于 `/api/plugins/proactive-agent`。CLI 命令前缀为 `hermes proactive`。
+
+| proactive_manage 动作 | REST | CLI 与用途 |
+|---|---|---|
+| push_sync | POST /sync-inbox | push-sync --summary 文本，可重复 --topic、--idea、--memory-note，可附 --last-user-active-at |
+| memory_read | GET /memory | memory-read 查看清单；--name facts 支持 --query、--since、--limit |
+| memory_write | PUT /memory/{name} | memory-write --name USER.md --content 文本 --mode append；支持 replace，以及 MEMORY.md、interests.md、knowledge.md |
+| export_since | GET /export | export-since [--since 时间] [--ack]；返回变化事项、笔记、摘要、记忆、事实、运行、投递与收件箱统计。ack 更新共享游标 |
+| inherit_memory | POST /inherit-memory | inherit-memory 用当前 default 快照覆盖同名记忆和事实库 |
+
+### 主 Agent Cron 双向同步提示词模板
+
+使用 proactive_manage 将本轮新增且允许共享的用户动态整理为 push_sync，包含 summary、topics、ideas、memory_notes 和真实的 last_user_active_at（带时区）。没有新增动态时跳过投递。用 export_since(since=上次成功保存的 cursor, ack=false) 读取全部变更，首次使用 since=0。复核事项笔记、摘要、记忆和 facts，去重后将有依据的结论写入主 Agent 记忆；成功后保存返回的 cursor 供下次使用。失败时保留旧游标重试。

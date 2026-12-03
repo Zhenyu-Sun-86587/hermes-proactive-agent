@@ -26,8 +26,6 @@ def register(ctx):
     )
     ctx.register_cli_command("proactive", "Run or control proactive research",
                              integration.setup_cli, lambda args: integration.cli(ctx, args))
-    ctx.register_hook("pre_llm_call", integration.turn_hook(ctx))
-    ctx.register_hook("post_gateway_admission", integration.admission_hook(ctx))
     ctx.register_hook("transform_tool_result", integration.search_result_hook(ctx))
     ctx.register_auxiliary_task("proactive_housekeeping", display_name="Proactive housekeeping",
                                 description="Review notes, user interests and activity")

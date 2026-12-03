@@ -17,7 +17,6 @@ from .rss import SOURCES
 
 PLUGIN = "proactive-agent"
 WORKER = "proactive"
-SYNC = ("sync_default_memory", "sync_default_conversation", "share_knowledge_to_default")
 HOOK = '''import asyncio
 import sys
 
@@ -90,8 +89,6 @@ def add_options(parser, *, wizard=False):
         parser.add_argument("--yes", action="store_true")
         parser.add_argument("--model")
         parser.add_argument("--provider")
-    for key in SYNC:
-        parser.add_argument("--" + key.replace("_", "-"), action=argparse.BooleanOptionalAction)
     parser.add_argument("--delivery-target", "--to")
     parser.add_argument("--delivery", choices=["dry-run", "live"])
     for key in ("quiet_start", "quiet_end", "cycle_tokens", "run_tokens", "reserve_tokens",
@@ -111,7 +108,7 @@ def options(args):
     if args.delivery_target is not None:
         delivery["delivery_target"] = args.delivery_target or None
     result = dict(policy={k: fields[k] for k in Policy.__dataclass_fields__ if fields.get(k) is not None},
-                  sync={k: fields[k] for k in SYNC if fields[k] is not None}, delivery=delivery,
+                  delivery=delivery,
                   sources={s: fields[s.replace("-", "_")] for s in SOURCES
                            if fields[s.replace("-", "_")] is not None})
     if args.tick_seconds is not None:
@@ -249,8 +246,9 @@ def apply_setup(store, engine, values, *, model=None, provider=None):
             delivery["delivery_target"] = _sole_target(targets(root))
         update_config(store, engine, {**values, "delivery": delivery})
         _install(root, model, provider)
-        for key in SYNC:
-            store.set(key, store.get(key, True))
+        if not store.get("initialized"):
+            from .memory_sync import inherit_memory
+            inherit_memory(store)
         store.set("worker_profile", WORKER)
         store.set("initialized", True)
         return dict(initialized=True, worker_profile=WORKER, dry_run=store.get("dry_run", True))
@@ -265,11 +263,6 @@ def run(store, engine, args):
         if not model and prompt_choice("后台模型", ["继承 default", "自定义模型"]):
             model = prompt("模型名")
             provider = prompt("Provider", default=provider or "auto")
-        labels = ("只读同步 default 的 USER.md 和 MEMORY.md", "只读同步 default 最近日常对话",
-                  "在 default 会话中引用复核知识")
-        for key, label in zip(SYNC, labels):
-            values["sync"].setdefault(key, store.get(key, True))
-            values["sync"][key] = prompt_yes_no(label, default=values["sync"][key])
         available = targets(store.data_dir.parents[1])
         suggested = store.get("delivery_target") if store.get("initialized") else _sole_target(available)
         target = values["delivery"].get("delivery_target", suggested)

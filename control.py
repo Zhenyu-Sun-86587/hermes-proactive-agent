@@ -6,7 +6,7 @@ from dataclasses import asdict
 from datetime import datetime
 from time import time
 
-from . import setup
+from . import setup, memory_sync
 from .rss import SOURCES
 from .store import ACTIVE_LIMIT, IDEA_LIMIT
 
@@ -26,19 +26,22 @@ ACTIONS = (
     "assign", "note", "wake_now", "stop", "pause", "resume",
     "pause_item", "resume_item", "cancel", "complete",
     "add_idea", "delete_idea", "update_idea", "promote_idea",
-    "source", "budget",
+    "source", "budget", "push_sync", "export_since", "memory_read", "memory_write", "inherit_memory",
 )
 MANAGE_SCHEMA = _schema(
     "proactive_manage",
-    "仅在当前用户明确要求时操作主动研究系统：交办/暂停/恢复/完成/取消事项、读取事项研究笔记(note)、管理 Ideas 灵感看板(add_idea/update_idea/promote_idea/delete_idea)、开关内置 RSS 源(source)、调整 Token 预算(budget)、调试触发一次主动研究(wake_now)及暂停/恢复/停止调度。闲聊不是委托。",
+    "仅在当前用户明确要求时操作主动研究系统：交办/暂停/恢复/完成/取消事项、读取事项研究笔记(note)、管理 Ideas 灵感看板(add_idea/update_idea/promote_idea/delete_idea)、开关内置 RSS 源(source)、调整 Token 预算(budget)、调试触发一次主动研究(wake_now)及暂停/恢复/停止调度。闲聊不是委托。已授权的 Cron 可用 push_sync 投递摘要、export_since 导出增量。memory_read 读取清单、文件或 facts，memory_write 写入指定文件，inherit_memory 显式继承 default 快照。",
     {"action": {"type": "string", "enum": list(ACTIONS)},
+     **{k: {"type": "string"} for k in ("summary", "source", "content", "mode", "query")},
+     **{k: {"type": ["number", "string"]} for k in ("since", "last_user_active_at")},
+     "ack": {"type": "boolean"}, "limit": {"type": "integer"},
      "title": {"type": "string"}, "item_id": {"type": "integer"},
      "idea_id": {"type": "integer"}, "text": {"type": "string"}, "name": {"type": "string"},
      "enabled": {"type": "boolean"}, "is_user_responsibility": {"type": "boolean"},
      **{k: {"type": "integer"} for k in ("cycle_tokens", "run_tokens", "reserve_tokens")},
      "deadline": {"type": "string", "description": "ISO 8601 with timezone"},
      **{name: {"type": "array", "items": {"type": "string"}}
-        for name in ("keywords", "tags", "rss_sources")}}, ["action"])
+        for name in ("keywords", "tags", "rss_sources", "topics", "ideas", "memory_notes")}}, ["action"])
 
 
 def json_text(value):
@@ -71,7 +74,7 @@ def update_config(store, engine, values):
                 interval_changed = True
         for name, enabled in values.get("sources", {}).items():
             engine.toggle_source(name, enabled)
-        for key, value in {**values.get("sync", {}), **delivery}.items():
+        for key, value in delivery.items():
             default = None if key == "delivery_target" else True
             if value != store.get(key, default):
                 store.set(key, value)
@@ -103,8 +106,9 @@ def state(store, engine, now=None):
         sent = store.db.execute("SELECT count(*) FROM deliveries WHERE at>?", (now - 86400,)).fetchone()[0]
         return {
             "setup": {"initialized": store.get("initialized", False), "worker_profile": setup.WORKER,
-                      **setup.default_route_info(store.data_dir.parents[1]),
-                      **{k: store.get(k, True) for k in setup.SYNC}},
+                      **setup.default_route_info(store.data_dir.parents[1])},
+            "last_memory_inherit_at": store.get("last_memory_inherit_at"),
+            "sync_inbox": memory_sync.summary(store),
             "runtime": {"paused": board["paused"], "quiet_active": engine._quiet(now),
                         "running_run_id": snap["running"], "gateway_loop_active": gateway_active(store),
                         "generation": board["generation"], "mode": engine.policy.mode, "now": now},
@@ -141,6 +145,11 @@ def check_wake_ready(store, engine, now=None):
 
 
 def manage(store, engine, action, **args):
+    action = action.replace("-", "_")
+    if action == "push_sync":
+        return memory_sync.push_sync(store, engine, **args)
+    if action in ("memory_read", "memory_write", "inherit_memory", "export_since"):
+        return getattr(memory_sync, action)(store, **args)
     if action == "note":
         item_id = args.get("item_id")
         if item_id is None:
@@ -231,6 +240,25 @@ def control_arguments(parser):
     budget = actions.add_parser("budget", add_help=False)
     for key in ("cycle_tokens", "run_tokens", "reserve_tokens"):
         budget.add_argument(key, type=int)
+    actions.add_parser("inherit-memory")
+    push = actions.add_parser("push-sync")
+    push.add_argument("--summary", required=True)
+    push.add_argument("--source", default="cli")
+    push.add_argument("--last-user-active-at")
+    for option, dest in (("topic", "topics"), ("idea", "ideas"), ("memory-note", "memory_notes")):
+        push.add_argument("--"+option, dest=dest, action="append")
+    read = actions.add_parser("memory-read")
+    read.add_argument("--name")
+    read.add_argument("--query")
+    read.add_argument("--since")
+    read.add_argument("--limit", type=int, default=30)
+    write = actions.add_parser("memory-write")
+    write.add_argument("--name", required=True)
+    write.add_argument("--content", required=True)
+    write.add_argument("--mode", choices=["replace", "append"], default="replace")
+    export = actions.add_parser("export-since")
+    export.add_argument("--since")
+    export.add_argument("--ack", action="store_true")
     return actions
 
 

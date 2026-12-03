@@ -58,19 +58,17 @@ def _deliver(ctx, store, engine, run_id, text, report_through):
         if report_through is not None:
             store.set("last_report_at", report_through)
         store.set("delivery_hashes", (receipts + [digest])[-25:])
-        store.set("unmirrored_message", None if receipt.get("mirrored") else
-                  {"target": target, "text": text})
         store.log("delivery.sent", {"run": run_id, "target": target, "hash": digest,
                                     "mirrored": bool(receipt.get("mirrored"))})
     return True
 
 
-def execute(ctx, store, peer_home):
+def execute(ctx, store):
     engine = Engine(store, control.policy(store))
     run = Run(**json.load(sys.stdin))
     if run.track != "housekeeping" or not engine.is_current(run.id):
         raise ValueError("housekeeping run is no longer admitted")
-    tracks.run_track(ctx, store, engine, run, peer_home,
+    tracks.run_track(ctx, store, engine, run,
                      lambda text, cutoff: direct_send(ctx, store, engine, run.id, text,
                                                       report_through=cutoff))
 
@@ -83,7 +81,7 @@ def supervise(ctx, store, engine, run, stopping=None):
     profile = setup.WORKER
     hooks.require_native(setup._config(store.data_dir.parents[1] / "profiles" / profile))
     if run.track == "foreground":
-        prompt = tracks.foreground_prompt(ctx, store, engine, run, store.data_dir.parents[1])
+        prompt = tracks.foreground_prompt(ctx, store, engine, run)
         payload = f"PROACTIVE_RUN {run.id}\n{prompt}"
         args = ["-p", profile, "chat", "--query-file", "-", "--oneshot", "-Q",
                 "--toolsets", hooks.TOOLSETS, "--max-turns", str(turns),

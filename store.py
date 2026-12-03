@@ -241,7 +241,7 @@ class Store:
 
                 if not user_requested and priority(item) <= priority(weakest):
                     return False
-                self.db.execute("UPDATE items SET attention='waiting' WHERE id=?", (weakest["id"],))
+                self.db.execute("UPDATE items SET attention='waiting',updated_at=? WHERE id=?", (now, weakest["id"]))
                 self.log("slot_released", {"id": weakest["id"], "for": item_id}, now)
             self.db.execute("UPDATE items SET attention='active',updated_at=? WHERE id=?", (now, item_id))
             self.log("activated", {"id": item_id}, now)
@@ -307,8 +307,8 @@ class Store:
             raise ValueError("empty note replacement")
         with self.transaction():
             changed = self.db.execute("""
-                UPDATE items SET note=? WHERE id=? AND note=? AND goal='open' AND attention!='paused'
-            """, (after, item_id, before)).rowcount
+                UPDATE items SET note=?,updated_at=? WHERE id=? AND note=? AND goal='open' AND attention!='paused'
+            """, (after, _time(now), item_id, before)).rowcount
             if changed:
                 self.log("note_compacted", {"id": item_id, "characters": len(after)}, now)
             return bool(changed)

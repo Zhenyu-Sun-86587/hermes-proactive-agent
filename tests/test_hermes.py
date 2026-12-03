@@ -82,7 +82,6 @@ def host(tmp_path, monkeypatch):
 
 def test_real_loader_tool_command_and_hook(host):
     home, python = host
-    # Bind the admission hook to one DM through the normal control-plane CLI.
     python("-m", "hermes_cli.main", "proactive", "setup", "--yes", "--to", "telegram:1234")
     (home / "plugin-data" / NAME / "knowledge.md").write_text("reviewed information")
     python("-c", textwrap.dedent("""
@@ -102,11 +101,11 @@ def test_real_loader_tool_command_and_hook(host):
         assert [i["id"] for i in status["responsibilities"]] == [assigned], status
         context = invoke_hook("pre_llm_call", session_id="s", conversation_history=[], user_message="hello",
                               is_first_turn=True, model="local", platform="cli")
-        assert any("reviewed information" in str(result) for result in context), context
+        assert not any(context), context
         invoke_hook("post_gateway_admission", platform="telegram", text="compiler",
                     source={"chat_id":"1234","chat_type":"dm","thread_id":None})
         status = json.loads(slash("status", platform="cli"))
-        assert status["pressure"][str(assigned)]["phasic"] > 0, status
+        assert status["pressure"][str(assigned)]["phasic"] == 0, status
         result = json.loads(handle_function_call("proactive_manage", {"action":"cancel","item_id":assigned},
                                                  task_id="t", session_id="s"))
         assert result == {"applied":"cancel"}, result
@@ -231,7 +230,7 @@ def test_native_worker_writes_notes_releases_and_settles_usage(host, gateway_dri
                 else:
                     result = json.loads(cli("-p", "proactive", "proactive", "tick"))
                     assert result["exit"] == 0 and result["track"] == "foreground"
-                expected = {"proactive_work", "web_search", "web_extract", "session_search"}
+                expected = {"proactive_work", "web_search", "web_extract", "session_search", "memory"}
                 assert server.offered == [expected] * 2
                 note, goal = db.execute("SELECT note,goal FROM items WHERE id=1").fetchone()
                 assert "loopback observation" in note and goal == "open"
@@ -312,3 +311,22 @@ def test_native_send_mirrors_to_existing_profile_a_dm(host):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_default_session_hook_registration(monkeypatch):
+    from types import SimpleNamespace
+    import proactive_agent
+    from proactive_agent import setup
+    monkeypatch.setattr(setup, "profile", lambda: "default")
+    hooks = {}
+    ignore = lambda *args, **kwargs: None
+    cleanup = []
+    ctx = SimpleNamespace(register_hook=hooks.__setitem__, register_tool=ignore,
+                          register_middleware=ignore, register_command=ignore,
+                          register_cli_command=ignore, register_auxiliary_task=ignore,
+                          on_unload=lambda callback: cleanup.append(callback))
+    proactive_agent.register(ctx)
+    assert "post_gateway_admission" not in hooks
+    assert hooks["pre_llm_call"](user_message="hello", session_id="human") is None
+    for close in cleanup:
+        close()

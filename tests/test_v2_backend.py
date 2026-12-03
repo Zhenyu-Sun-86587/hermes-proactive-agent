@@ -58,7 +58,7 @@ def test_setup_inherits_once_and_limits_profile(home, monkeypatch):
     assert "other-plugin" in safe_load((home / "config.yaml").read_text())["plugins"]["enabled"]
     with integration.user_store(None) as store:
         assert store.get("delivery_target") == "telegram:123:42"
-        assert all(store.get(k) is True for k in setup.SYNC)
+        assert store.get("last_memory_inherit_at")
     monkeypatch.setenv("HERMES_HOME", str(worker))
     with integration.worker_store(None) as store:
         assert store.data_dir == home / "plugin-data/proactive-agent"
@@ -79,27 +79,9 @@ def test_interactive_setup_and_private_sync(home, monkeypatch):
     cfg = safe_load((home / "profiles/proactive/config.yaml").read_text())
     assert cfg["model"]["default"] == "custom-model"
     with integration.user_store(None) as store:
-        assert not any(store.get(k) for k in setup.SYNC)
-        (home / "memories").mkdir()
-        for file in ("MEMORY.md", "USER.md"):
-            (home / "memories" / file).write_text(file + " content")
-        assert not tracks.default_memory(store, home)
-        store.set("sync_default_memory", True)
-        assert len(tracks.default_memory(store, home)) == 2
-        monkeypatch.setattr(tracks, "conversation_window", lambda *a, **kw: ["recent"])
-        assert tracks.synced_conversation(store, home, 0) == []
-        store.set("sync_default_conversation", True)
-        assert tracks.synced_conversation(store, home, 0) == ["recent"]
         engine = Engine(store, control.policy(store))
         assert not any(engine.snapshot()["sources"].values())
         assert engine.policy.timezone == "Asia/Shanghai"
-        (store.data_dir / "knowledge.md").write_text("reviewed")
-        ctx = SimpleNamespace(session_source=lambda: "cli", in_delegated_child=lambda **kw: False,
-                              fork_origin=lambda: None, turn_origin=lambda: None, current_cron_execution=lambda: None)
-        before = integration.turn_hook(ctx)
-        assert before(platform="cli", user_message="hello") is None
-        store.set("share_knowledge_to_default", True)
-        assert "reviewed" in before(platform="cli", user_message="hello")["context"]
 
 
 def test_actual_tools_idea_lifecycle(home):
@@ -337,7 +319,7 @@ def test_dashboard_setup_inherits_and_resyncs(api, home):
     initial = api.get("state").json()["setup"]
     assert initial == {"initialized": False, "worker_profile": "proactive",
                        "default_model": "test", "default_provider": "custom",
-                       "worker_model": None, "worker_provider": None, **dict.fromkeys(setup.SYNC, True)}
+                       "worker_model": None, "worker_provider": None}
     worker = home / "profiles/proactive"
     assert not worker.exists()
     assert api.post("setup", json={}).json() == {
@@ -352,12 +334,12 @@ def test_dashboard_setup_inherits_and_resyncs(api, home):
     assert (home / "hooks/proactive-agent-autostart/handler.py").is_file()
 
     custom = {"inherit_default_model": False, "model": "worker-only", "provider": "other",
-              "delivery": {"dry_run": False}, "sync": {"sync_default_memory": False},
+              "delivery": {"dry_run": False},
               "policy": {"timezone": "Asia/Shanghai", "max_messages": 2}, "sources": {"hacker-news": False}}
     assert api.post("setup", json=custom).json()["dry_run"] is False
     state = api.get("state").json()
     assert state["setup"] == {**initial, "initialized": True, "worker_model": "worker-only",
-                              "worker_provider": "other", "sync_default_memory": False}
+                              "worker_provider": "other"}
     assert safe_load((worker / "config.yaml").read_text())["model"] == {"default": "worker-only", "provider": "other"}
     assert state["policy"]["timezone"] == "Asia/Shanghai" and state["policy"]["max_messages"] == 2
     assert not state["sources"]["hacker-news"]["enabled"]
@@ -373,7 +355,7 @@ def test_dashboard_setup_inherits_and_resyncs(api, home):
     state = api.get("state").json()
     assert state["setup"]["worker_model"] == state["setup"]["default_model"] == "refreshed"
     assert state["setup"]["worker_provider"] == state["setup"]["default_provider"] == "legacy"
-    assert not state["setup"]["sync_default_memory"] and state["policy"]["max_messages"] == 2
+    assert state["policy"]["max_messages"] == 2
 
 
 def test_dashboard_setup_explicitly_unbound_without_env(api, home):
@@ -445,7 +427,7 @@ def test_dashboard_endpoints_are_shared_and_atomic(api, home, monkeypatch):
     assert not api.get("state").json()["setup"]["initialized"]
     assert api.post("control", json={"action": "tick"}).status_code == 409
     provision(home, "--yes", "--no-hacker-news", "--no-hermes-releases")
-    result = api.put("config", json={"policy": {"max_messages": 4}, "sync": {"sync_default_memory": False},
+    result = api.put("config", json={"policy": {"max_messages": 4},
                                     "sources": {"hermes-releases": True}, "tick_seconds": 9,
                                     "delivery": {"dry_run": False}}).json()
     assert result == {"ok": True}
@@ -453,7 +435,7 @@ def test_dashboard_endpoints_are_shared_and_atomic(api, home, monkeypatch):
     state = api.get("state").json()
     assert state["schedule"]["tick_seconds"] == 9 and state["policy"]["max_messages"] == 4
     assert state["delivery"]["available_targets"] == ["telegram:123:42"]
-    assert not state["setup"]["sync_default_memory"] and not state["delivery"]["dry_run"]
+    assert not state["delivery"]["dry_run"]
     assert isinstance(api.put("config", json={"extra": True}).json()["detail"], str)
     assert api.put("config", json={"policy": {"timezone": "Unknown/City"}}).status_code == 400
     assert api.put("config", json={"delivery": {"delivery_target": "telegram:999"}}).status_code == 400
@@ -559,7 +541,126 @@ def test_dashboard_reads_during_worker_write(api, home):
 
 def test_foreground_motive_guidance():
     for name, cues in {"curiosity": ("RSS", "verify"), "reflection": ("note(id)", "ideas()", "assumptions"),
-                       "anticipation": ("conversation", "default memory", "read-only"),
+                       "anticipation": ("sync_inbox", "profile memory", "read-only"),
                        "care": ("quiet period", "check-in", "finish quietly")}.items():
         guidance = tracks.FOREGROUND.split(f"For a{'n' if name == 'anticipation' else ''} {name} target", 1)[1]
         assert all(cue in guidance.split("For a", 1)[0] for cue in cues)
+
+
+@pytest.mark.parametrize("database", ["memory_store.db", "custom.db"])
+def test_memory_snapshot_and_exchange_ports(api, home, database):
+    import sqlite3
+    from contextlib import closing
+
+    worker = home / "profiles/proactive"
+    worker.mkdir(parents=True)
+    (worker / "state.db").write_bytes(b"existing sessions")
+    (home / "plugins/holographic").mkdir(parents=True)
+    (home / "config.yaml").write_text(
+        "memory: {provider: holographic, memory_enabled: true, user_profile_enabled: true, memory_char_limit: 10000}\n"
+        + ("plugins: {hermes-memory-store: {db_path: custom.db}}\n" if database == "custom.db" else ""))
+    files = ["USER.md", "MEMORY.md", "nested/layered.md"]
+    for name in files:
+        path = home / "memories" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    with closing(sqlite3.connect(home / database)) as live:
+        live.execute("PRAGMA journal_mode=WAL")
+        live.execute("CREATE TABLE facts(fact_id INTEGER, content, category, tags, trust_score, created_at, updated_at)")
+        live.execute("INSERT INTO facts VALUES(1,'first','topic','[]',1,'2001-01-01','2001-01-01')")
+        live.commit()
+        assert api.post("setup", json={}).is_success
+        assert api.get("memory").json()["fact_store"]["fact_count"] == 1
+        config = safe_load((worker / "config.yaml").read_text())
+        assert config["memory"]["provider"] == "holographic" and config["memory"]["nudge_interval"] == 0
+        assert "holographic" in config["plugins"]["enabled"]
+        assert (worker / "plugins/holographic").resolve() == home / "plugins/holographic"
+        if database == "custom.db":
+            assert Path(config["plugins"]["hermes-memory-store"]["db_path"]) == worker / "memory_store.db"
+        for name in files:
+            path = worker / "memories" / name
+            assert path.read_text() == name and path.stat().st_mode & 0o777 == 0o600
+        live.execute("INSERT INTO facts VALUES(2,'second','topic','[]',1,'2002-01-01','2002-01-01')")
+        live.commit()
+        assert api.post("setup", json={}).is_success
+        assert api.get("memory").json()["fact_store"]["fact_count"] == 1
+        inherited = api.post("inherit-memory").json()
+        assert inherited["facts_copied"] == 2 and sorted(inherited["copied_files"]) == sorted(files)
+    assert (worker / "state.db").read_bytes() == b"existing sessions"
+    assert (worker / "memory_store.db").stat().st_mode & 0o777 == 0o600
+    rows = api.get("memory", params={"name":"facts", "query":"TOPIC", "since":"2001-01-01T00:00:00Z"}).json()
+    assert [r["fact_id"] for r in rows] == [2]
+    for name in ("USER.md", "MEMORY.md", "interests.md", "knowledge.md"):
+        assert api.put("memory/"+name, json={"content":"a"}).is_success
+        assert api.put("memory/"+name, json={"content":"b", "mode":"append"}).is_success
+        assert api.get("memory", params={"name":name}).json()["content"] == "ab"
+    assert api.put("memory/sync_inbox.json", json={"content":"[]"}).status_code == 400
+    with integration.user_store(None) as store:
+        with pytest.raises(ValueError):
+            control.manage(store, Engine(store), "memory_write", name="../USER.md", content="escape")
+        item = store.create_item("closed exploration")
+        store.append_note(item, "exported note")
+        store.close_exploration(item, "abandoned")
+    exported = api.get("export", params={"ack":"true"}).json()
+    assert "exported note" in exported["items"][0]["note"] and exported["items"][0]["goal"] == "abandoned"
+    assert len(exported["facts"]) == 2 and exported["memories"]["USER.md"]["content"] == "ab"
+    again = api.get("export").json()
+    assert again["since"] == exported["cursor"] and not again["items"] and not again["facts"]
+
+
+def test_sync_inbox_housekeeping_lifecycle(api, home, monkeypatch):
+    import time
+    from proactive_agent import memory_sync
+    now = time.time()
+    provision(home, "--yes")
+    with integration.user_store(None) as store:
+        engine = Engine(store)
+        store.set("last_housekeeping", now)
+        store.db.execute("UPDATE motives SET tonic=10,phasic=5,backoff=.5,waiting=1 WHERE name='care'")
+        entry = api.post("sync-inbox", json=dict(summary="prefers optics", ideas=["test lenses"],
+                         memory_notes=["lens review"], last_user_active_at=now)).json()
+        assert entry["status"] == "pending" and store.get("last_chat") == now
+        assert tuple(store.db.execute("SELECT tonic,phasic,backoff,waiting FROM motives WHERE name='care'").fetchone()) == (0,0,1,0)
+        for motive, pulse in (("anticipation",12), ("reflection",8)):
+            assert store.db.execute("SELECT phasic FROM motives WHERE name=?", (motive,)).fetchone()[0] == pulse
+        assert engine.tick(now+899, draw=1) is None
+        run = engine.tick(now+900, draw=1)
+        assert run.reasons == ["inbox"]
+        def review(ctx, engine, run, context):
+            assert context["sync_inbox"][0]["summary"] == "prefers optics"
+            return dict(interests=[dict(category="stable", summary="Optics", quote="prefers optics", replaces="")],
+                        knowledge="Optics digest", compact="", discard_ideas=[], new_ideas=["test lenses"]*2,
+                        memory_append="Reviewed notes", language="en")
+        monkeypatch.setattr(tracks, "_review", review)
+        tracks.run_track(None, store, engine, run, None)
+        assert memory_sync.inbox(store)[0]["consumed_at"] and memory_sync.summary(store)["pending_count"] == 0
+        assert "consumed" in (store.data_dir / "sync_inbox.md").read_text()
+        assert "prefers optics" in tracks.read_digest(store,"interests")
+        assert "Optics digest" in tracks.read_digest(store,"knowledge")
+        assert "Reviewed notes" in (home/"profiles/proactive/memories/MEMORY.md").read_text()
+        assert [r["text"] for r in store.ideas()] == ["test lenses"]
+
+
+def test_external_sync_cli_and_retention(home, capsys):
+    from proactive_agent import memory_sync
+    parser = argparse.ArgumentParser()
+    integration.setup_cli(parser)
+    def cli(*args):
+        integration.cli(None, parser.parse_args(args))
+        return json.loads(capsys.readouterr().out)
+    provision(home, "--yes")
+    assert cli("memory-read", "--name", "facts") == []
+    assert not (home / "profiles/proactive/memory_store.db").exists()
+    cli("memory-write", "--name", "knowledge.md", "--content", "reviewed")
+    assert cli("memory-read", "--name", "knowledge.md")["content"] == "reviewed"
+    assert cli("inherit-memory")["facts_copied"] == 0
+    entry = cli("push-sync", "--summary", "sync", "--topic", "a", "--idea", "b", "--memory-note", "c",
+                "--last-user-active-at", "2001-01-01T00:00:00Z")
+    assert entry["topics"] == ["a"] and entry["ideas"] == ["b"] and entry["memory_notes"] == ["c"]
+    assert cli("export-since", "--ack")["sync_inbox"]["pending_count"] == 1
+    with integration.user_store(None) as store:
+        rows = [entry] + [dict(entry, id=str(i), status="consumed", consumed_at=1) for i in range(60)]
+        memory_sync.save_inbox(store, rows)
+        kept = memory_sync.inbox(store)
+        assert kept == [entry] + rows[-50:]
+        assert "sync" in (store.data_dir / "sync_inbox.md").read_text()

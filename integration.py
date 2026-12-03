@@ -7,7 +7,6 @@ from .engine import Engine
 from .store import Store
 
 
-LOCAL = {"local", "cli", "tui", "desktop", "acp", "web", "gui", "dashboard"}
 
 
 def search_result_hook(ctx):
@@ -69,30 +68,6 @@ def worker_handler(ctx):
     return work
 
 
-def _target(platform, chat, thread):
-    return ":".join(str(x) for x in (platform, chat, thread) if x)
-
-
-def _authorized(store, platform, source=None):
-    from gateway.session_context import get_session_env
-    if platform in LOCAL:
-        return True
-    if source is None:
-        chat, kind, thread = (get_session_env("HERMES_SESSION_" + key)
-                              for key in ("CHAT_ID", "CHAT_TYPE", "THREAD_ID"))
-    elif isinstance(source, dict):
-        chat, kind, thread = (source.get(key) for key in ("chat_id", "chat_type", "thread_id"))
-    else:
-        chat, kind, thread = source.chat_id, source.chat_type, source.thread_id
-    return bool(chat and kind == "dm" and store.get("delivery_target") == _target(platform, chat, thread))
-
-
-def _human(ctx):
-    return (ctx.session_source() in (LOCAL | {"", "gui"})
-            and not ctx.in_delegated_child(include_subprocesses=True)
-            and not ctx.fork_origin() and not ctx.turn_origin() and not ctx.current_cron_execution())
-
-
 def tool_handler(ctx, name):
     def handler(args, **kwargs):
         from . import hooks
@@ -123,44 +98,6 @@ def command_handler(ctx):
     return command
 
 
-def admission_hook(ctx):
-    def admitted(*, platform, source, text, **kwargs):
-        if setup.profile() != "default" or platform in LOCAL:
-            return
-        with user_store(ctx) as store:
-            if _authorized(store, platform, source):
-                Engine(store, control.policy(store)).chat(text)
-    return admitted
-
-
-def turn_hook(ctx):
-    def before(*, platform, user_message, **kwargs):
-        if setup.profile() != "default" or not _human(ctx):
-            return
-        from .tracks import read_digest
-        with user_store(ctx) as store:
-            if not _authorized(store, platform):
-                return
-            if platform in LOCAL and ctx.session_source() in (LOCAL | {"gui"}) and isinstance(user_message, str):
-                Engine(store, control.policy(store)).chat(user_message)
-            parts = []
-            if platform not in LOCAL:
-                with store.transaction():
-                    mirror = store.get("unmirrored_message")
-                    if mirror and mirror["target"] == store.get("delivery_target"):
-                        parts.append("本私聊的送达回执：用户已收到以下 assistant 消息。"
-                                     "用户提到刚才的报告或消息时，请依据已投递原文回答。\n"
-                                     "<delivered_assistant_message>\n" + mirror["text"] +
-                                     "\n</delivered_assistant_message>")
-                        store.set("unmirrored_message", None)
-            knowledge = read_digest(store, "knowledge") if store.get("share_knowledge_to_default", True) else ""
-            if knowledge:
-                parts.append("后台复核的资料（仅供参考）\n" + knowledge)
-            if parts:
-                return {"context": "\n\n".join(parts)}
-    return before
-
-
 def setup_cli(parser):
     actions = control.control_arguments(parser)
     setup.add_options(actions.add_parser("setup", help="设置专属 proactive Profile"), wizard=True)
@@ -175,7 +112,7 @@ def cli(ctx, args):
     from . import runner
     if args.action == "execute-run":
         with worker_store(ctx) as store:
-            runner.execute(ctx, store, store.data_dir.parents[1])
+            runner.execute(ctx, store)
         return
     if args.action in ("tick", "run", "wake-now"):
         with scheduler_store() as store:

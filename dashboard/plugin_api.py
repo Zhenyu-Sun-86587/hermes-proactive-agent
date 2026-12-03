@@ -112,12 +112,6 @@ class Delivery(TypedDict, total=False):
     dry_run: bool
 
 
-class Sync(TypedDict, total=False):
-    sync_default_memory: bool
-    sync_default_conversation: bool
-    share_knowledge_to_default: bool
-
-
 RouteName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
@@ -128,7 +122,6 @@ class SetupRequest(Body):
     provider: RouteName | None = None
     policy: SetupPolicy = Field(default_factory=dict)
     delivery: Delivery = Field(default_factory=dict)
-    sync: Sync = Field(default_factory=dict)
     sources: dict[str, bool] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -143,7 +136,6 @@ class SetupRequest(Body):
 class Config(Body):
     policy: PolicyUpdate | None = None
     delivery: Delivery | None = None
-    sync: Sync | None = None
     sources: dict[str, bool] | None = None
     tick_seconds: int | None = None
 
@@ -156,7 +148,7 @@ def state():
 
 @router.post("/setup")
 def initialize(body: SetupRequest):
-    values = body.model_dump(include={"policy", "delivery", "sync", "sources"})
+    values = body.model_dump(include={"policy", "delivery", "sources"})
     with opened() as (store, engine):
         result = setup.apply_setup(store, engine, values, model=body.model, provider=body.provider)
         started = gateway_loop.start_if_online(store)
@@ -251,3 +243,42 @@ def configure(body: Config):
         raise ValueError("configuration fields must have values")
     with opened() as (store, engine):
         return control.update_config(store, engine, values)
+
+
+class SyncDrop(Body):
+    summary: str
+    source: str = "api"
+    topics: list[str] = []
+    ideas: list[str] = []
+    memory_notes: list[str] = []
+    last_user_active_at: float | str | None = None
+
+
+class MemoryWrite(Body):
+    content: str
+    mode: Literal["replace", "append"] = "replace"
+
+
+@router.post("/sync-inbox")
+def push_sync(body: SyncDrop):
+    return manage("push_sync", **body.model_dump())
+
+
+@router.get("/memory")
+def memory_read(name: str | None = None, since: str | None = None, query: str | None = None, limit: int = 30):
+    return manage("memory_read", name=name, since=since, query=query, limit=limit)
+
+
+@router.put("/memory/{name}")
+def memory_write(name: str, body: MemoryWrite):
+    return manage("memory_write", name=name, **body.model_dump())
+
+
+@router.get("/export")
+def export(since: str | None = None, ack: bool = False):
+    return manage("export_since", since=since, ack=ack)
+
+
+@router.post("/inherit-memory")
+def inherit():
+    return manage("inherit_memory")

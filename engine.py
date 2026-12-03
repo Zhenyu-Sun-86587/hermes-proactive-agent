@@ -13,6 +13,7 @@ from . import ownership
 from .rss import SOURCES
 
 
+INBOX_COOLDOWN = 15 * 60
 HOUR = 3600
 DAY = 24 * HOUR
 LEASE = 30 * 60
@@ -606,12 +607,17 @@ class Engine:
             period_due = cycle > self.store.get("maintenance_cycle")
             last_housekeeping = self.store.get("last_housekeeping")
             notes_due = housekeeping_due and (last_housekeeping is None or now - last_housekeeping >= self.policy.refractory_seconds)
-            if not force and (period_due or notes_due):
+            from .memory_sync import inbox
+            inbox_due = (last_housekeeping is None or now - last_housekeeping >= INBOX_COOLDOWN) and any(
+                r["status"] == "pending" for r in inbox(self.store))
+            if not force and (period_due or notes_due or inbox_due):
                 limit = self._allowance("housekeeping", now)
                 if limit:
                     self.store.set("maintenance_cycle", cycle)
                     self.store.set("last_housekeeping", now)
                     reasons = (["period"] if period_due else []) + (["notes"] if notes_due else [])
+                    if inbox_due:
+                        reasons.append("inbox")
                     return self._admit("housekeeping", reasons, [], now, limit)
 
             # Invalidated timers release their slots even in quiet hours or during cooldown.

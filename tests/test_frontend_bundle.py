@@ -13,10 +13,10 @@ DESKTOP = PLUGIN / "desktop" / "plugin.js"
 WEB = DASHBOARD / "dist" / "index.js"
 NODE = os.environ.get("NODE_BINARY") or shutil.which("node")
 STATE = {
+    "sync_inbox": {"pending_count": 2, "consumed_count": 3, "last_pushed_at": None},
     "setup": {
         "initialized": False, "worker_profile": "proactive", "default_provider": "deepseek",
-        "default_model": "deepseek-flash", "worker_provider": None, "worker_model": None, "sync_default_memory": True,
-        "sync_default_conversation": False, "share_knowledge_to_default": True,
+        "default_model": "deepseek-flash", "worker_provider": None, "worker_model": None,
     },
     "runtime": {
         "now": 1800000000, "paused": False, "gateway_loop_active": True, "quiet_active": False,
@@ -262,7 +262,6 @@ async function main() {
   const start = '一键初始化主动调度';
   const expected = {
     inherit_default_model: true,
-    sync: { sync_default_memory: true, sync_default_conversation: false, share_knowledge_to_default: true },
     delivery: { delivery_target: state.delivery.delivery_target, dry_run: true },
     policy: { timezone: 'America/New_York', quiet_start: 22, quiet_end: 8, max_messages: 3,
       cycle_tokens: 500000, run_tokens: 120000, reserve_tokens: 30000 }, sources: { 'hermes-releases': true }
@@ -276,9 +275,9 @@ async function main() {
   await toggle('观察模式（仅记录推送）', false);
   assert.equal(nodes('input').find(n => n.props.name === 'delivery_target').props.required, true);
   await fillForm(start, { model: ' custom-model ', provider: ' custom-provider ', delivery_target: 'test:456',
-    sync_default_memory: null, 'source-hermes-releases': null, timezone: 'Europe/Paris', max_messages: '5' });
+    'source-hermes-releases': null, timezone: 'Europe/Paris', max_messages: '5' });
   sent('/setup', 'POST', { ...expected, inherit_default_model: false,
-    sync: { ...expected.sync, sync_default_memory: false }, delivery: { delivery_target: 'test:456', dry_run: false },
+    delivery: { delivery_target: 'test:456', dry_run: false },
     policy: { ...expected.policy, timezone: 'Europe/Paris', max_messages: 5 }, sources: { 'hermes-releases': false }, model: 'custom-model', provider: 'custom-provider' });
   includes('重启一次 Gateway');
   assert.ok(!visibleCopy().includes(start));
@@ -346,8 +345,10 @@ async function main() {
   includes('deepseek / deepseek-flash');
   await click('切换为真实推送');
   sent('/config', 'PUT', { delivery: { dry_run: false } });
-  await toggle('只读同步 default 记忆', false);
-  sent('/config', 'PUT', { sync: { sync_default_memory: false } });
+  includes("待整合 2 条 · 已整合 3 条");
+  includes("主 Agent Cron 双向同步提示词模板");
+  await click("从 default 继承记忆快照");
+  sent("/inherit-memory", "POST", {});
   await toggle('hermes-releases', false);
   sent('/config', 'PUT', { sources: { 'hermes-releases': false } });
   nodes('select').find(n => content(n).includes('test:456')).props.onChange({ target: { value: 'test:456' } });
