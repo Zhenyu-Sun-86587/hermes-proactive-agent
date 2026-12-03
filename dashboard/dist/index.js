@@ -3,7 +3,7 @@
   const SDK = window.__HERMES_PLUGIN_SDK__;
   const h = SDK.React.createElement;
   const { useCallback, useEffect, useMemo, useRef, useState } = SDK.hooks;
-  const rootClass = 'pa-page';
+  const rootClass = 'pa-page pa-page-web';
   const pageStyles = null;
   function request(path, options = {}) {
     const init = { method: options.method };
@@ -34,6 +34,21 @@
     timer: '预约触发', deadline: '事项截止', period_report: '周期汇报', running: '已有运行正在执行', paused: '调度已暂停', quiet_hours: '勿扰时段'
   };
 
+  // Electron wraps REST failures in an IPC message. Web usually supplies the detail directly.
+  function errorText(error) {
+    const message = (error?.message || String(error)).replace(/^Error invoking remote method '[^']+':\s*/, '')
+      .replace(/^Error:\s*/, '').replace(/^\d{3}:\s*/, '').trim();
+    if (!message.startsWith('{')) return message;
+    try {
+      const { detail } = JSON.parse(message);
+      if (typeof detail === 'string') return detail;
+      if (Array.isArray(detail)) return detail.map(issue => issue.msg).join('；');
+    } catch {
+      // A non-JSON response can still carry a useful message.
+    }
+    return message;
+  }
+
   function useRead(request, path, interval = 0) {
     const [snapshot, setSnapshot] = useState({ data: null, error: '', received: 0 });
     const sequence = useRef(0);
@@ -45,7 +60,7 @@
         const data = await request(path);
         if (sequence.current === id) setSnapshot({ data, error: '', received: Date.now() });
       } catch (e) {
-        if (sequence.current === id) setSnapshot(prev => ({ ...prev, error: e.message || String(e) }));
+        if (sequence.current === id) setSnapshot(prev => ({ ...prev, error: errorText(e) }));
       } finally {
         if (sequence.current === id) loading.current = false;
       }
@@ -62,7 +77,7 @@
   }
 
   function ReadError({ error, retry, label }) {
-    return area('pa-error', h('span', { role: 'alert' }, label + ' · ' + error), button('重试', retry));
+    return h('div', { className: 'pa-error', 'aria-label': label }, h('span', { role: 'alert' }, error), button('重试', retry));
   }
 
   function Countdown({ at, now, received }) {
@@ -71,35 +86,51 @@
       const timer = setInterval(() => setClock(Date.now()), 1000);
       return () => clearInterval(timer);
     }, []);
-    if (at == null) return muted('暂无运行预估');
+    if (at == null) return '暂无预估';
     const left = Math.ceil(at - now - Math.max(0, clock - received) / 1000);
-    if (left <= 0) return muted('已到预计时间，等待心跳评估');
-    return muted('距今 ' + Math.floor(left / 3600) + ' 时 ' + Math.floor(left % 3600 / 60) + ' 分 ' + left % 60 + ' 秒');
+    if (left <= 0) return '等待心跳评估';
+    return [Math.floor(left / 3600), Math.floor(left % 3600 / 60), left % 60].map(n => String(n).padStart(2, '0')).join(':');
   }
 
-  function Overview({ data, received, mutate, busy, refresh }) {
-    const { runtime, budget, schedule, setup } = data;
-    const control = (label, action, disabled = false) => button(label,
-      () => mutate('/control', 'POST', { action }, label + '指令已提交'), { disabled: busy || disabled });
-    return h('header', { className: 'pa-overview' },
-      area('pa-heading', area('pa-stack', h('h1', null, '主动调度'), muted('工作配置 · ' + setup.worker_profile)),
-        area('pa-actions', control(runtime.paused ? '恢复' : '暂停', runtime.paused ? 'resume' : 'pause'),
-          control('停止当前运行', 'stop', !runtime.running_run_id), control('立即评估', 'tick'), button('刷新', refresh))),
-      area('pa-actions', badge(runtime.paused ? '已暂停' : '运行中', runtime.paused ? 'warn' : 'good'),
-        badge(runtime.quiet_active ? '勿扰时段' : '可调度时段', runtime.quiet_active ? 'warn' : ''),
-        badge(runtime.gateway_loop_active ? 'Gateway 心跳活跃' : 'Gateway 心跳未活跃', runtime.gateway_loop_active ? 'good' : 'warn'),
-        runtime.running_run_id && badge('运行 ID · ' + runtime.running_run_id),
-        !setup.initialized && badge('尚未初始化 · hermes proactive setup', 'warn')),
+  function Navigation({ data, workspace, setWorkspace, mutate, busy, refresh }) {
+    const { runtime } = data;
+    const action = (label, verb, props = {}) => button(label,
+      () => mutate('/control', 'POST', { action: verb }, label + '指令已提交'), { disabled: busy, ...props });
+    const itemCount = new Set([...data.active, ...data.waiting, ...data.responsibilities].map(item => item.id)).size;
+    const counts = { ideas: data.ideas.length, items: itemCount, records: data.recent_events.length };
+    return area('pa-tabbar',
+      h('nav', { className: 'pa-nav', 'aria-label': '主动调度工作台' }, ...workspaces.map(([id, label]) =>
+        h('button', { type: 'button', key: id, 'aria-current': workspace === id ? 'page' : undefined,
+          onClick: () => setWorkspace(id) }, label, counts[id] != null && h('span', { className: 'pa-count' }, counts[id])))),
+      area('pa-tools', action(runtime.paused ? '恢复' : '暂停', runtime.paused ? 'resume' : 'pause'),
+        action('立即评估', 'tick', { className: 'pa-primary' }), button('刷新', refresh, { disabled: busy }),
+        action('停止当前运行', 'stop', { disabled: busy || !runtime.running_run_id })));
+  }
+
+  function Overview({ data, received, request, revision }) {
+    const { runtime, budget, schedule, delivery } = data;
+    const status = runtime.paused ? '已暂停' : runtime.running_run_id ? '执行中' :
+      runtime.gateway_loop_active ? '待评估' : '等待心跳';
+    return area('pa-overview',
       area('pa-summary',
-        area('pa-next', muted('预计下次运行'), h('strong', null, stamp(schedule.estimated_next_run_at)),
-          h(Countdown, { at: schedule.estimated_next_run_at, now: runtime.now, received }),
-          muted(reasonText[schedule.estimated_next_reason] || schedule.estimated_next_reason || '暂无预测原因')),
-        area('pa-schedule', metric('下次心跳', stamp(schedule.next_heartbeat_at)), metric('不应期解除', stamp(schedule.refractory_until)),
-          metric('最近预约', stamp(schedule.next_timer_at)), metric('下次周期汇报', stamp(schedule.next_report_at))),
-        area('pa-budget', muted('周期 Token 预算'), h('strong', null, count(budget.spent) + ' / ' + count(budget.cycle_tokens)),
-          area('pa-bar', h('i', { style: { width: clamp(100 * budget.spent / (budget.cycle_tokens || 1)) + '%' } })),
-          muted('单轮上限 ' + count(budget.run_tokens) + ' · 内务保底 ' + count(budget.reserve_tokens)),
-          muted('保底剩余 ' + count(budget.reserved_for_housekeeping) + ' · 配速 ×' + Number(budget.pacing.toFixed(3))))));
+        area('pa-stat', muted('预计下次运行'), h('strong', null,
+          h(Countdown, { at: schedule.estimated_next_run_at, now: runtime.now, received })),
+          muted(stamp(schedule.estimated_next_run_at)), muted(reasonText[schedule.estimated_next_reason] || schedule.estimated_next_reason)),
+        area('pa-stat', muted('预算配速'), h('strong', null, '×' + Number(budget.pacing.toFixed(3))),
+          muted(count(budget.spent) + ' / ' + count(budget.cycle_tokens) + ' Token'),
+          area('pa-bar', h('i', { style: { width: clamp(100 * budget.spent / (budget.cycle_tokens || 1)) + '%' } }))),
+        area('pa-stat', muted('推送状态'), h('strong', null, delivery.dry_run ? '观察模式' : '真实推送'),
+          muted(delivery.delivery_target || '尚未绑定目标'),
+          muted('最近 24 小时 · ' + delivery.sent_last_24h + ' / ' + delivery.max_messages + ' 条')),
+        area('pa-stat', muted('运行状态'), h('strong', { className: 'pa-status ' + (runtime.paused || !runtime.gateway_loop_active ? 'warn' : 'good') }, status),
+          muted(runtime.gateway_loop_active ? 'Gateway 心跳活跃' : 'Gateway 心跳未活跃'),
+          muted(runtime.quiet_active ? '当前为勿扰时段' : '当前可调度'), runtime.running_run_id && muted(runtime.running_run_id))),
+      h(Pressure, { data, request, revision }),
+      section('调度时间表', null, area('pa-grid', metric('下次心跳', stamp(schedule.next_heartbeat_at)),
+        metric('不应期解除', stamp(schedule.refractory_until)), metric('最近预约', stamp(schedule.next_timer_at)),
+        metric('下次周期汇报', stamp(schedule.next_report_at))),
+        muted('单轮上限 ' + count(budget.run_tokens) + ' Token · 内务保底 ' + count(budget.reserve_tokens) +
+          ' Token · 保底剩余 ' + count(budget.reserved_for_housekeeping) + ' Token')));
   }
 
   const lineColors = ['--pa-accent', '--pa-green', '--pa-gold', '--pa-blue', '--pa-purple', '--pa-red', '--pa-cyan'];
@@ -209,15 +240,16 @@
         else form.reset();
       }
     }
-    return h('form', { onSubmit: save, className: 'pa-form' },
-      field('灵感正文', h('textarea', { name: 'text', rows: 2, required: true, defaultValue: idea?.text || '' })),
-      area('pa-actions', field('标签（逗号分隔）', h('input', { name: 'tags', defaultValue: (idea?.tags || []).join(', ') })),
-        submit(idea ? '保存编辑' : '新增灵感'), close && button('放弃编辑', close)));
+    return h('form', { onSubmit: save, className: 'pa-compose' },
+      field('灵感正文', idea ? h('textarea', { name: 'text', rows: 2, required: true, defaultValue: idea.text }) :
+        h('input', { name: 'text', required: true, placeholder: '记下一条灵感…' })),
+      field('标签', h('input', { name: 'tags', placeholder: '可选，逗号分隔', defaultValue: (idea?.tags || []).join(', ') })),
+      area('pa-actions', submit(idea ? '保存编辑' : '新增灵感'), close && button('放弃编辑', close)));
   }
 
   function Ideas({ data, mutate }) {
     const [editing, setEditing] = useState(null);
-    return section('Ideas 灵感看板', badge(data.ideas.length + ' / ' + data.idea_limit),
+    return section('灵感看板', badge(data.ideas.length + ' / ' + data.idea_limit),
       h(IdeaForm, { mutate }),
       ...data.ideas.map(idea => {
         const path = '/ideas/' + idea.id;
@@ -248,7 +280,7 @@
         keywords: tags(values.get('keywords')), tags: tags(values.get('tags')), rss_sources: tags(values.get('sources')) };
       if (await mutate('/items', 'POST', body, '事项已创建')) form.reset();
     }
-    return h('details', { className: 'pa-disclosure' }, h('summary', null, '新建事项'),
+    return h('details', { className: 'pa-disclosure' }, h('summary', null, '＋ 新建事项'),
       h('form', { onSubmit: save, className: 'pa-form' },
         field('事项标题', h('input', { name: 'title', required: true })),
         area('pa-grid', field('截止时间（本地时间，可选）', h('input', { name: 'deadline', type: 'datetime-local' })),
@@ -291,14 +323,65 @@
       }), !data[tab].length && empty('此分组暂无事项。'));
   }
 
-  const syncFields = [['sync_default_memory', '读取 default 记忆'], ['sync_default_conversation', '同步 default 最近对话'],
-    ['share_knowledge_to_default', '向 default 共享复核知识']];
+  const syncFields = [['sync_default_memory', '只读同步 default 记忆'], ['sync_default_conversation', '只读同步 default 近期对话'],
+    ['share_knowledge_to_default', '在 default 引用复核知识']];
   const policyFields = [
     ['timezone', '调度时区'], ['quiet_start', '勿扰开始（小时）', 0, 23], ['quiet_end', '勿扰结束（小时）', 0, 23],
     ['max_messages', '24h 消息上限', 0], ['refractory_seconds', '不应期（秒）', 1],
-    ['cycle_tokens', '周期 Token 预算', 0], ['run_tokens', '单轮 Token 上限', 1], ['reserve_tokens', '内务保底 Token', 0],
+    ['cycle_tokens', '周期 Token 预算', 1], ['run_tokens', '单轮 Token 上限', 1], ['reserve_tokens', '内务保底 Token', 0],
     ['tick_seconds', '心跳间隔（秒）', 1]
   ];
+
+  const setupPolicyFields = policyFields.filter(([key]) => key !== 'tick_seconds' && key !== 'refractory_seconds');
+
+  function SetupWizard({ data, mutate, writing }) {
+    const { setup, delivery, policy, sources } = data;
+    const [localTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+    const [inherit, setInherit] = useState(true);
+    const [dryRun, setDryRun] = useState(true);
+    const defaultTarget = delivery.delivery_target || (delivery.available_targets.length === 1 ? delivery.available_targets[0] : '');
+    async function apply(event) {
+      event.preventDefault();
+      const values = new FormData(event.currentTarget);
+      const body = {
+        inherit_default_model: inherit,
+        sync: Object.fromEntries(syncFields.map(([key]) => [key, values.has(key)])),
+        delivery: { delivery_target: values.get('delivery_target').trim() || null, dry_run: dryRun },
+        policy: Object.fromEntries(setupPolicyFields.map(([key]) =>
+          [key, key === 'timezone' ? values.get(key).trim() : Number(values.get(key))])),
+        sources: Object.fromEntries(Object.keys(sources).map(key => [key, values.has('source-' + key)]))
+      };
+      if (!inherit) {
+        body.model = values.get('model').trim();
+        body.provider = values.get('provider').trim() || null;
+      }
+      await mutate('/setup', 'POST', body, '主动调度已初始化');
+    }
+    return h('section', { className: 'pa-setup pa-card', 'aria-label': '初始化主动调度' },
+      area('pa-intro', h('h2', null, '启用主动调度'),
+        h('p', null, '将自动创建唯一专属 proactive 智能体。日常对话继续留在 default，后台研究和事项跟进由 proactive 完成。'),
+        area('pa-route', muted('default 的 Provider / 模型'),
+          h('strong', null, [setup.default_provider || '默认 Provider', setup.default_model || '默认模型'].join(' / ')))),
+      h('form', { onSubmit: apply, className: 'pa-setup-form' },
+        h('label', { className: 'pa-switch' }, '继承 default 模型',
+          h('input', { type: 'checkbox', checked: inherit, onChange: e => setInherit(e.target.checked) })),
+        !inherit && area('pa-grid', field('Provider', h('input', { name: 'provider', placeholder: '自动选择', defaultValue: setup.default_provider || '' })),
+          field('模型', h('input', { name: 'model', required: true, defaultValue: setup.default_model || '' }))),
+        ...syncFields.map(([key, label]) => h('label', { key, className: 'pa-switch' }, label,
+          h('input', { type: 'checkbox', name: key, defaultChecked: setup[key] }))),
+        field('default 私聊推送目标', h('input', { name: 'delivery_target', list: 'pa-setup-targets', defaultValue: defaultTarget,
+          placeholder: dryRun ? '选择或输入，观察模式下可留空' : '选择或输入私聊目标', required: !dryRun })),
+        h('datalist', { id: 'pa-setup-targets' }, ...delivery.available_targets.map(t => h('option', { key: t, value: t }))),
+        h('label', { className: 'pa-switch' }, '观察模式（仅记录推送）',
+          h('input', { type: 'checkbox', checked: dryRun, onChange: e => setDryRun(e.target.checked) })),
+        h('details', { className: 'pa-disclosure' }, h('summary', null, '高级设置 · 预算、勿扰与 RSS'),
+          area('pa-grid', ...setupPolicyFields.map(([key, label, min, max]) =>
+            h('label', { key, className: 'pa-field' }, label, h('input', { name: key, defaultValue: key === 'timezone' ? localTimezone : policy[key],
+              type: min == null ? 'text' : 'number', min, max, required: true })))),
+          h('h3', null, '内置 RSS 源'), ...Object.entries(sources).map(([key, source]) =>
+            h('label', { key, className: 'pa-switch' }, key, h('input', { name: 'source-' + key, type: 'checkbox', defaultChecked: source.enabled })))),
+        h('div', { className: 'pa-setup-footer' }, submit(writing ? '正在初始化…' : '一键初始化主动调度'))));
+  }
 
   function Policy({ data, save }) {
     // Keep only edits locally so polling can update untouched fields.
@@ -349,6 +432,10 @@
           h('option', { value: '' }, '手动输入'), ...delivery.available_targets.map(t => h('option', { key: t, value: t }, t)))),
         field('投递目标', h('input', { value: target ?? delivery.delivery_target ?? '', onChange: e => setTarget(e.target.value) })),
         h('button', { type: 'submit', disabled: target === null }, '保存目标')),
+      h('h3', null, '专属智能体'),
+      muted('proactive 当前使用 · ' + ([data.setup.worker_provider, data.setup.worker_model].filter(Boolean).join(' / ') || '默认模型')),
+      area('pa-actions', button('重新同步 default 配置到 proactive',
+        () => mutate('/setup', 'POST', { inherit_default_model: true }, '已同步 default 配置'))),
       h('h3', null, 'default 记忆与对话'), ...syncFields.map(([key, label]) => h('div', { key },
         toggle(label, data.setup[key], checked => save({ sync: { [key]: checked } })))),
       h('h3', null, '内置 RSS 源'), ...Object.entries(data.sources).map(([key, source]) =>
@@ -380,12 +467,12 @@
       disclosure('完整状态 JSON', h('pre', null, JSON.stringify(data, null, 2))));
   }
 
-  const workspaces = [['ideas', '灵感看板', Ideas], ['items', '事项与笔记', Items],
+  const workspaces = [['overview', '概览与压力', Overview], ['ideas', '灵感看板', Ideas], ['items', '事项与笔记', Items],
     ['config', '推送与配置', Settings], ['records', '状态与日志', Records]];
 
   function ProactivePage({ request }) {
     const state = useRead(request, '/state', 30000);
-    const [workspace, setWorkspace] = useState('ideas');
+    const [workspace, setWorkspace] = useState('overview');
     const [revision, setRevision] = useState(0);
     const [writing, setWriting] = useState(false);
     const [notice, setNotice] = useState(null);
@@ -401,32 +488,31 @@
       setWriting(true);
       setNotice(null);
       try {
-        await request(path, { method, body });
-        setNotice({ message });
+        const result = await request(path, { method, body });
+        setNotice({ message: result?.needs_gateway_restart ? message + '。重启一次 Gateway 即可生效。' : message });
         await refresh();
         return true;
       } catch (error) {
-        setNotice({ error: true, message: error.message || String(error) });
+        setNotice({ error: true, message: errorText(error) });
         return false;
       } finally {
         lock.current = false;
         setWriting(false);
       }
     }
+    const data = state.data;
+    const ready = data?.setup.initialized;
     const View = workspaces.find(([id]) => id === workspace)[2];
     return h('main', { className: rootClass, lang: 'zh-CN' }, pageStyles,
       area('pa-content',
-        !state.data && h('h1', null, '主动调度'),
-        state.error && h(ReadError, { label: '无法读取调度状态，请检查插件后端是否启用', error: state.error, retry: refresh }),
-        !state.data && !state.error && empty('正在读取调度状态…'),
-        state.data && h(Overview, { data: state.data, received: state.received, busy, refresh, mutate }),
+        h('header', { className: 'pa-header' }, h('h1', null, '主动调度'),
+          h('p', null, '管理后台研究、灵感与待办事项，掌握下一次调度的时机。')),
+        state.error && h(ReadError, { label: '读取调度状态', error: state.error, retry: refresh }),
         notice && h('div', { className: notice.error ? 'pa-error' : 'pa-notice', role: notice.error ? 'alert' : 'status' }, notice.message),
-        state.data && h(Pressure, { data: state.data, request, revision }),
-        state.data && area('pa-workspace',
-          h('nav', { className: 'pa-nav', 'aria-label': '主动调度工作台' }, ...workspaces.map(([id, label]) =>
-            button(label, () => setWorkspace(id), { key: id, 'aria-pressed': workspace === id }))),
-          h('fieldset', { className: 'pa-controls', disabled: busy, 'aria-busy': writing },
-            h(View, { data: state.data, mutate, request })))));
+        !data && !state.error && empty('正在读取调度状态…'),
+        ready && h(Navigation, { data, workspace, setWorkspace, mutate, busy, refresh }),
+        data && h('fieldset', { className: 'pa-controls', disabled: busy, 'aria-busy': writing },
+          ready ? h(View, { data, received: state.received, mutate, request, revision }) : h(SetupWizard, { data, mutate, writing }))));
   }
 
   function DashboardPage() {

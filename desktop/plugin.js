@@ -4,123 +4,176 @@ import { jsx } from 'react/jsx-runtime';
 
 const rootClass = 'pa-page h-full overflow-y-auto';
 const pageStyles = h('style', null, `.pa-page {
-  --pa-bg: var(--ui-bg-editor);
-  --pa-ink: var(--ui-text-primary);
-  --pa-muted: var(--ui-text-secondary);
-  --pa-accent: var(--ui-accent);
-  --pa-line: var(--ui-stroke-secondary);
-  --pa-field: var(--ui-bg-input);
-  --pa-surface: var(--ui-bg-card);
-  --pa-soft: var(--ui-bg-secondary);
-  --pa-green: var(--ui-green);
-  --pa-gold: var(--ui-yellow);
-  --pa-red: var(--ui-red);
-  --pa-blue: var(--ui-blue);
-  --pa-purple: var(--ui-purple);
-  --pa-cyan: var(--ui-cyan);
-  height: 100%;
-  overflow-y: auto;
-}
-.pa-page {
+  --pa-bg: var(--ui-bg-editor, var(--background-base, #faf9f7));
+  --pa-surface: var(--ui-bg-card, var(--color-card, #fff));
+  --pa-ink: var(--ui-text-primary, var(--color-card-foreground, #18181b));
+  --pa-muted: var(--ui-text-secondary, color-mix(in srgb, var(--pa-ink) 68%, var(--pa-bg)));
+  --pa-line: var(--portal-stroke-hairline, var(--ui-stroke-secondary, color-mix(in srgb, var(--pa-ink) 9%, transparent)));
+  --pa-control-line: color-mix(in srgb, var(--pa-ink) 20%, transparent);
+  --pa-soft: color-mix(in srgb, var(--pa-ink) 5%, transparent);
+  --pa-action: #18181b;
+  --pa-action-text: #fff;
+  --pa-green: #779783;
+  --pa-gold: #b29870;
+  --pa-blue: #7e94ab;
+  --pa-purple: #94869e;
+  --pa-red: #b0827d;
+  --pa-cyan: #78a0a4;
+  --pa-accent: #697f95;
   box-sizing: border-box;
-  color: var(--pa-ink);
+  min-width: 0;
+  min-height: 100%;
   background: var(--pa-bg);
+  color: var(--pa-ink);
   font: inherit;
   font-size: 14px;
-  line-height: 1.5;
+  line-height: 1.55;
   overflow-wrap: anywhere;
   container-type: inline-size;
 }
+.dark .pa-page { --pa-action: #eeeef0; --pa-action-text: #18181b; }
 .pa-page *, .pa-page *::before, .pa-page *::after { box-sizing: border-box; }
-.pa-page .pa-content { display: grid; gap: 18px; max-width: 1440px; margin: 0 auto; padding: clamp(12px, 2.5%, 34px); }
-.pa-page h1, .pa-page h2, .pa-page h3, .pa-page p, .pa-page pre { margin: 0; }
-.pa-page h1 { font-size: 26px; line-height: 1.2; font-weight: 700; }
-.pa-page h2 { font-size: 17px; font-weight: 650; }
-.pa-page h3 { font-size: 15px; font-weight: 650; margin-top: 12px; }
-.pa-page small, .pa-page .pa-field > span { color: var(--pa-muted); font-size: 12px; }
-.pa-page .pa-stack, .pa-page .pa-card, .pa-page .pa-overview, .pa-page .pa-row, .pa-page .pa-metric,
-.pa-page .pa-budget, .pa-page .pa-next, .pa-page .pa-form, .pa-page .pa-field { display: grid; gap: 6px; min-width: 0; align-content: start; }
-.pa-page .pa-overview, .pa-page .pa-card { border: 1px solid var(--pa-line); border-radius: 12px; background: var(--pa-surface); padding: 18px; gap: 12px; }
-.pa-page .pa-overview { border-top: 3px solid var(--pa-accent); }
-.pa-page .pa-heading, .pa-page .pa-actions, .pa-page .pa-segments, .pa-page .pa-legend, .pa-page .pa-detail,
-.pa-page .pa-source, .pa-page .pa-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.pa-page .pa-heading { justify-content: space-between; }
-.pa-page .pa-actions.pa-form { display: flex; }
-.pa-page .pa-actions:has(.pa-field) { align-items: flex-end; }
-.pa-page .pa-badge { display: inline-block; max-width: 100%; padding: 2px 8px; border-radius: 99px; font-size: 12px;
-  color: var(--pa-ink); background: var(--pa-soft); border: 1px solid var(--pa-line); }
-.pa-page .pa-badge.good, .pa-page .pa-badge.warn { border-color: color-mix(in srgb, var(--pa-tone) 60%, var(--pa-line));
-  background: color-mix(in srgb, var(--pa-tone) 12%, transparent); }
+.pa-page .pa-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 28px;
+  max-width: 1296px;
+  margin-inline: auto;
+  padding: 32px 40px;
+}
+.pa-page :is(h1,h2,h3,p,pre) { margin: 0; }
+.pa-page :is(h2,h3,strong,b,summary) { font-weight: 500; }
+.pa-page h1 { font-size: 32px; line-height: 1.18; font-weight: 300; letter-spacing: -.02em; }
+.pa-page h2 { font-size: 17px; line-height: 1.4; }
+.pa-page h3 { margin-top: 12px; font-size: 14px; }
+.pa-page small, .pa-page .pa-field { color: var(--pa-muted); font-size: 12px; }
+.pa-page .pa-header p { color: var(--pa-muted); margin-top: 8px; }
+.pa-page :is(.pa-stack,.pa-overview,.pa-card,.pa-row,.pa-field,.pa-form,.pa-metric,.pa-stat,.pa-intro,.pa-route,.pa-setup-form) {
+  display: grid; align-content: start; min-width: 0; gap: 6px;
+}
+.pa-page .pa-overview { gap: 28px; }
+.pa-page :is(.pa-card,.pa-stat) { background: var(--pa-surface); border: 1px solid var(--pa-line); border-radius: 10px; padding: 20px; }
+.pa-page .pa-card { gap: 14px; }
+.pa-page :is(.pa-heading,.pa-actions,.pa-tools,.pa-segments,.pa-legend,.pa-detail,.pa-source,.pa-tabbar,.pa-nav) {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.pa-page :is(.pa-heading,.pa-tabbar) { justify-content: space-between; }
+.pa-page .pa-tabbar { border-bottom: 1px solid var(--pa-line); gap: 4px 16px; }
+.pa-page .pa-nav { flex-wrap: nowrap; gap: 18px; max-width: 100%; overflow-x: auto; }
+.pa-page button, .pa-page input:not([type=checkbox]), .pa-page select, .pa-page textarea {
+  min-width: 0; max-width: 100%; border-radius: 5px; color: var(--pa-ink); font: inherit; font-size: 13px;
+}
+.pa-page :is(input:not([type=checkbox]),select,textarea) {
+  width: 100%; min-height: 34px; padding: 6px 9px; background: var(--pa-surface); border: 1px solid var(--pa-control-line);
+}
+.pa-page textarea { resize: vertical; }
+.pa-page button { border: 1px solid transparent; padding: 5px 9px; background: transparent; line-height: 1.45; }
+.pa-page button, .pa-page summary, .pa-page :is(.pa-switch,.pa-toggle) { cursor: pointer; }
+.pa-page button:enabled:hover, .pa-page button[aria-pressed=true] { background: var(--pa-soft); }
+.pa-page .pa-tools { gap: 3px; padding-block: 4px; }
+.pa-page .pa-primary { background: var(--pa-action); color: var(--pa-action-text); padding: 6px 13px; font-weight: 500; }
+.pa-page .pa-primary:enabled:hover { background: color-mix(in srgb, var(--pa-action) 88%, var(--pa-bg)); }
+.pa-page button:disabled { opacity: .45; cursor: default; }
+.pa-page :focus-visible { outline: 2px solid var(--pa-action); outline-offset: 2px; }
+.pa-page .pa-nav button {
+  flex: none; display: inline-flex; align-items: baseline; gap: 5px; min-height: 44px; padding: 11px 0;
+  border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--pa-muted); white-space: nowrap;
+}
+.pa-page .pa-nav button:enabled:hover { background: transparent; color: var(--pa-ink); }
+.pa-page .pa-nav button[aria-current=page] { color: var(--pa-ink); border-bottom-color: var(--pa-action); font-weight: 500; }
+.pa-page .pa-nav button:focus-visible { outline-offset: -2px; }
+.pa-page .pa-count { font-size: 11px; color: var(--pa-muted); font-variant-numeric: tabular-nums; }
+.pa-page .pa-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 6px; border-radius: 4px; background: var(--pa-soft); color: var(--pa-muted); font-size: 11px; }
 .pa-page .good { --pa-tone: var(--pa-green); }
 .pa-page .warn { --pa-tone: var(--pa-gold); }
-.pa-page button, .pa-page input:not([type=checkbox]), .pa-page textarea, .pa-page select {
-  min-width: 0; max-width: 100%; border: 1px solid var(--pa-line); border-radius: 6px;
-  padding: 5px 9px; background: var(--pa-field); color: var(--pa-ink); font: inherit; font-size: 13px;
+.pa-page .pa-badge:is(.good,.warn) { background: color-mix(in srgb, var(--pa-tone) 11%, transparent); }
+.pa-page .pa-status, .pa-page .pa-badge:is(.good,.warn) { display: inline-flex; align-items: center; gap: 6px; }
+.pa-page .pa-status::before, .pa-page .pa-badge:is(.good,.warn)::before {
+  content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--pa-tone);
 }
-.pa-page button, .pa-page summary, .pa-page .pa-toggle { cursor: pointer; }
-.pa-page button:hover:enabled, .pa-page button[aria-pressed=true], .pa-page .pa-primary { background: var(--pa-soft); border-color: var(--pa-accent); }
-.pa-page button[aria-pressed=true], .pa-page .pa-primary { font-weight: 650; }
-.pa-page button:disabled { opacity: .55; cursor: default; }
-.pa-page :focus-visible { outline: 2px solid var(--pa-accent); outline-offset: 2px; }
-.pa-page textarea { width: 100%; resize: vertical; }
-.pa-page input[type=checkbox] { accent-color: var(--pa-accent); vertical-align: middle; }
-.pa-page .pa-summary { display: grid; grid-template-columns: 1fr 1.5fr 1fr; gap: 20px; border-top: 1px solid var(--pa-line); padding-top: 14px; }
-.pa-page .pa-next strong, .pa-page .pa-budget strong { font-size: 19px; font-variant-numeric: tabular-nums; }
-.pa-page .pa-schedule, .pa-page .pa-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.pa-page .pa-grid { grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); }
-.pa-page .pa-metric { gap: 2px; }
-.pa-page .pa-metric strong, .pa-page .pa-axis, .pa-page .pa-pool { font-variant-numeric: tabular-nums; }
-.pa-page .pa-pressure { display: grid; align-items: start; grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr); gap: 16px; }
-.pa-page .pa-chart { display: grid; gap: 8px; }
+.pa-page .pa-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.pa-page .pa-stat { gap: 4px; }
+.pa-page .pa-stat strong { font-size: 22px; line-height: 1.4; margin: 2px 0; letter-spacing: -.025em; }
+.pa-page :is(.pa-stat,.pa-pool,.pa-axis,.pa-metric) { font-variant-numeric: tabular-nums; }
+.pa-page .pa-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr)); gap: 12px 16px; }
+.pa-page .pa-pressure { display: grid; align-items: start; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); gap: 16px; }
+.pa-page .pa-chart { display: grid; gap: 10px; }
 .pa-page .pa-plot { display: flex; height: clamp(140px, 18cqw, 224px); gap: 8px; }
 .pa-page .pa-y-axis { display: flex; width: 28px; flex: none; flex-direction: column; justify-content: space-between; text-align: right; }
 .pa-page .pa-plot > svg { width: 100%; min-width: 0; height: 100%; overflow: hidden; cursor: crosshair; }
-.pa-page .pa-plot line, .pa-page .pa-plot path { vector-effect: non-scaling-stroke; }
+.pa-page .pa-plot :is(line,path) { vector-effect: non-scaling-stroke; }
 .pa-page .pa-axis { display: flex; margin-left: 36px; justify-content: space-between; gap: 6px; }
-.pa-page .pa-legend, .pa-page .pa-detail { font-size: 12px; }
-.pa-page .pa-legend span { display: inline-flex; align-items: center; gap: 4px; }
-.pa-page .pa-legend i { display: inline-block; width: 12px; height: 3px; border-radius: 3px; }
-.pa-page .pa-detail, .pa-page .pa-note, .pa-page pre { padding: 10px; border-radius: 6px; background: var(--pa-soft); color: var(--pa-ink); }
-.pa-page .pa-pool { display: grid; gap: 4px; }
+.pa-page :is(.pa-legend,.pa-detail) { font-size: 12px; color: var(--pa-muted); }
+.pa-page .pa-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.pa-page .pa-legend i { width: 12px; height: 2px; }
+.pa-page .pa-pool { display: grid; gap: 5px; }
 .pa-page .pa-pool b { margin-left: auto; }
-.pa-page .pa-bar { display: flex; height: 6px; overflow: hidden; background: var(--pa-soft); border-radius: 4px; }
-.pa-page .pa-bar i { background: var(--pa-accent); }
+.pa-page .pa-bar { display: flex; height: 4px; overflow: hidden; background: var(--pa-soft); border-radius: 3px; }
+.pa-page .pa-bar i { background: var(--pa-green); }
 .pa-page .pa-bar i + i { background: var(--pa-gold); }
-.pa-page .pa-nav { gap: 4px; padding-bottom: 8px; }
-.pa-page .pa-nav button { padding: 6px 12px; }
-.pa-page .pa-controls { min-width: 0; padding: 0; margin: 0; border: 0; }
-.pa-page .pa-form { gap: 10px; }
-.pa-page .pa-row, .pa-page .pa-source, .pa-page .pa-disclosure { border-top: 1px solid var(--pa-line); padding-top: 10px; }
-.pa-page .pa-source { justify-content: flex-start; }
+.pa-page .pa-controls { min-width: 0; margin: 0; padding: 0; border: 0; }
+.pa-page .pa-compose { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; align-items: end; gap: 10px; }
+.pa-page .pa-actions.pa-form { display: flex; align-items: end; }
+.pa-page .pa-actions.pa-form .pa-field { flex: 1 1 160px; }
+.pa-page :is(.pa-row,.pa-source,.pa-disclosure) { padding-top: 12px; border-top: 1px solid var(--pa-line); }
+.pa-page .pa-row { gap: 4px; }
+.pa-page .pa-row .pa-actions button { padding: 3px 7px; }
+.pa-page .pa-title-button { padding: 0; text-align: start; font-weight: 500; }
+.pa-page .pa-disclosure > summary { width: fit-content; }
+.pa-page .pa-disclosure[open] > summary { margin-bottom: 14px; }
 .pa-page .pa-toggle { display: inline-flex; align-items: center; gap: 8px; }
-.pa-page .pa-title-button { border: 0; padding: 0; background: transparent; font-weight: 650; text-align: left; }
-.pa-page .pa-disclosure summary { font-weight: 600; }
-.pa-page .pa-disclosure[open] summary { margin-bottom: 8px; }
-.pa-page .pa-prose, .pa-page pre, .pa-page .pa-note { white-space: pre-wrap; overflow-wrap: anywhere; }
-.pa-page .pa-note, .pa-page pre { max-height: 24rem; overflow: auto; font: 12px/1.6 ui-monospace, monospace; }
-.pa-page .pa-note-finding, .pa-page .pa-note-failed, .pa-page .pa-note-excluded, .pa-page .pa-note-blocker, .pa-page .pa-note-next {
-  border-inline-start: 3px solid var(--mark); padding-inline-start: 6px; background: color-mix(in srgb, var(--mark) 10%, transparent); }
+.pa-page input[type=checkbox] { accent-color: var(--pa-action); }
+.pa-page .pa-setup { grid-template-columns: minmax(0, .9fr) minmax(0, 1.25fr); gap: 36px; padding: 28px; }
+.pa-page .pa-setup h2 { font-size: 22px; letter-spacing: -.02em; }
+.pa-page .pa-intro { gap: 10px; }
+.pa-page .pa-intro p { max-width: 32em; color: var(--pa-muted); }
+.pa-page .pa-route { margin-top: 12px; padding-top: 14px; border-top: 1px solid var(--pa-line); }
+.pa-page .pa-route strong { font: 14px/1.6 ui-monospace, monospace; }
+.pa-page .pa-setup-form { gap: 12px; }
+.pa-page .pa-switch { min-height: 28px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.pa-page .pa-switch input {
+  appearance: none; display: inline-grid; flex: none; align-items: center; width: 30px; height: 18px;
+  margin: 0; padding: 2px; border: 1px solid var(--pa-control-line); border-radius: 12px; background: var(--pa-soft); cursor: pointer;
+}
+.pa-page .pa-switch input::before { content: ''; width: 12px; height: 12px; border-radius: 50%; background: var(--pa-muted); }
+.pa-page .pa-switch input:checked { background: var(--pa-action); border-color: transparent; }
+.pa-page .pa-switch input:checked::before { transform: translateX(12px); background: var(--pa-action-text); }
+.pa-page .pa-setup-footer { border-top: 1px solid var(--pa-line); padding-top: 16px; }
+.pa-page :is(.pa-prose,pre,.pa-note) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.pa-page :is(.pa-note,pre) { max-height: 24rem; overflow: auto; font: 12px/1.7 ui-monospace, monospace; }
+.pa-page .pa-note > div { padding-inline-start: 8px; border-inline-start: 2px solid var(--mark, transparent); }
 .pa-page .pa-note-finding { --mark: var(--pa-green); }
 .pa-page .pa-note-failed { --mark: var(--pa-red); }
 .pa-page .pa-note-excluded { --mark: var(--pa-muted); }
 .pa-page .pa-note-blocker { --mark: var(--pa-gold); }
 .pa-page .pa-note-next { --mark: var(--pa-blue); }
-.pa-page .pa-empty { color: var(--pa-muted); padding: 18px 0; }
-.pa-page .pa-error, .pa-page .pa-notice { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 8px 12px;
-  border-inline-start: 3px solid var(--pa-red); background: var(--pa-soft); }
-.pa-page .pa-content > [role=status], .pa-page .pa-content > [role=alert] { position: sticky; top: 4px; z-index: 1; background: var(--pa-bg); }
-.pa-page .pa-notice { border-color: var(--pa-green); }
+.pa-page .pa-empty { color: var(--pa-muted); padding: 12px 0; }
+.pa-page :is(.pa-error,.pa-notice) { display: flex; gap: 9px; align-items: center; font-size: 13px; }
+.pa-page :is(.pa-error,.pa-notice)::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--pa-red); }
+.pa-page .pa-notice::before { background: var(--pa-green); }
 .pa-page .pa-table-scroll { overflow: auto; max-height: 24rem; }
 .pa-page table { border-collapse: collapse; width: 100%; font-size: 13px; }
 .pa-page th, .pa-page td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--pa-line); }
-@container (max-width: 800px) {
+@container (max-width: 820px) {
+  .pa-page .pa-content { padding: 28px 24px; }
   .pa-page .pa-pressure { grid-template-columns: 1fr; }
   .pa-page .pa-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pa-page .pa-tabbar { flex-direction: column-reverse; align-items: stretch; }
+  .pa-page .pa-tools { justify-content: end; }
 }
-@container (max-width: 500px) {
-  .pa-page .pa-summary { grid-template-columns: 1fr; gap: 14px; }
-  .pa-page .pa-overview, .pa-page .pa-card { padding: 12px; }
-  .pa-page .pa-content { gap: 12px; }
+@container (max-width: 620px) {
+  .pa-page .pa-content { padding: 24px 16px; gap: 20px; }
+  .pa-page .pa-setup { grid-template-columns: 1fr; gap: 24px; }
+  .pa-page :is(.pa-card,.pa-stat) { padding: 16px; }
+  .pa-page .pa-compose { grid-template-columns: 1fr; }
+}
+@container (max-width: 360px) {
+  .pa-page .pa-summary { grid-template-columns: 1fr; }
+}
+@media (forced-colors: active) {
+  .pa-page .pa-switch input { appearance: auto; width: 18px; }
+  .pa-page .pa-switch input::before { display: none; }
 }`);
 
 // This view is shipped in both entry files because each host loads one script.
@@ -143,6 +196,21 @@ const reasonText = {
   timer: '预约触发', deadline: '事项截止', period_report: '周期汇报', running: '已有运行正在执行', paused: '调度已暂停', quiet_hours: '勿扰时段'
 };
 
+// Electron wraps REST failures in an IPC message. Web usually supplies the detail directly.
+function errorText(error) {
+  const message = (error?.message || String(error)).replace(/^Error invoking remote method '[^']+':\s*/, '')
+    .replace(/^Error:\s*/, '').replace(/^\d{3}:\s*/, '').trim();
+  if (!message.startsWith('{')) return message;
+  try {
+    const { detail } = JSON.parse(message);
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail)) return detail.map(issue => issue.msg).join('；');
+  } catch {
+    // A non-JSON response can still carry a useful message.
+  }
+  return message;
+}
+
 function useRead(request, path, interval = 0) {
   const [snapshot, setSnapshot] = useState({ data: null, error: '', received: 0 });
   const sequence = useRef(0);
@@ -154,7 +222,7 @@ function useRead(request, path, interval = 0) {
       const data = await request(path);
       if (sequence.current === id) setSnapshot({ data, error: '', received: Date.now() });
     } catch (e) {
-      if (sequence.current === id) setSnapshot(prev => ({ ...prev, error: e.message || String(e) }));
+      if (sequence.current === id) setSnapshot(prev => ({ ...prev, error: errorText(e) }));
     } finally {
       if (sequence.current === id) loading.current = false;
     }
@@ -171,7 +239,7 @@ function useRead(request, path, interval = 0) {
 }
 
 function ReadError({ error, retry, label }) {
-  return area('pa-error', h('span', { role: 'alert' }, label + ' · ' + error), button('重试', retry));
+  return h('div', { className: 'pa-error', 'aria-label': label }, h('span', { role: 'alert' }, error), button('重试', retry));
 }
 
 function Countdown({ at, now, received }) {
@@ -180,35 +248,51 @@ function Countdown({ at, now, received }) {
     const timer = setInterval(() => setClock(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
-  if (at == null) return muted('暂无运行预估');
+  if (at == null) return '暂无预估';
   const left = Math.ceil(at - now - Math.max(0, clock - received) / 1000);
-  if (left <= 0) return muted('已到预计时间，等待心跳评估');
-  return muted('距今 ' + Math.floor(left / 3600) + ' 时 ' + Math.floor(left % 3600 / 60) + ' 分 ' + left % 60 + ' 秒');
+  if (left <= 0) return '等待心跳评估';
+  return [Math.floor(left / 3600), Math.floor(left % 3600 / 60), left % 60].map(n => String(n).padStart(2, '0')).join(':');
 }
 
-function Overview({ data, received, mutate, busy, refresh }) {
-  const { runtime, budget, schedule, setup } = data;
-  const control = (label, action, disabled = false) => button(label,
-    () => mutate('/control', 'POST', { action }, label + '指令已提交'), { disabled: busy || disabled });
-  return h('header', { className: 'pa-overview' },
-    area('pa-heading', area('pa-stack', h('h1', null, '主动调度'), muted('工作配置 · ' + setup.worker_profile)),
-      area('pa-actions', control(runtime.paused ? '恢复' : '暂停', runtime.paused ? 'resume' : 'pause'),
-        control('停止当前运行', 'stop', !runtime.running_run_id), control('立即评估', 'tick'), button('刷新', refresh))),
-    area('pa-actions', badge(runtime.paused ? '已暂停' : '运行中', runtime.paused ? 'warn' : 'good'),
-      badge(runtime.quiet_active ? '勿扰时段' : '可调度时段', runtime.quiet_active ? 'warn' : ''),
-      badge(runtime.gateway_loop_active ? 'Gateway 心跳活跃' : 'Gateway 心跳未活跃', runtime.gateway_loop_active ? 'good' : 'warn'),
-      runtime.running_run_id && badge('运行 ID · ' + runtime.running_run_id),
-      !setup.initialized && badge('尚未初始化 · hermes proactive setup', 'warn')),
+function Navigation({ data, workspace, setWorkspace, mutate, busy, refresh }) {
+  const { runtime } = data;
+  const action = (label, verb, props = {}) => button(label,
+    () => mutate('/control', 'POST', { action: verb }, label + '指令已提交'), { disabled: busy, ...props });
+  const itemCount = new Set([...data.active, ...data.waiting, ...data.responsibilities].map(item => item.id)).size;
+  const counts = { ideas: data.ideas.length, items: itemCount, records: data.recent_events.length };
+  return area('pa-tabbar',
+    h('nav', { className: 'pa-nav', 'aria-label': '主动调度工作台' }, ...workspaces.map(([id, label]) =>
+      h('button', { type: 'button', key: id, 'aria-current': workspace === id ? 'page' : undefined,
+        onClick: () => setWorkspace(id) }, label, counts[id] != null && h('span', { className: 'pa-count' }, counts[id])))),
+    area('pa-tools', action(runtime.paused ? '恢复' : '暂停', runtime.paused ? 'resume' : 'pause'),
+      action('立即评估', 'tick', { className: 'pa-primary' }), button('刷新', refresh, { disabled: busy }),
+      action('停止当前运行', 'stop', { disabled: busy || !runtime.running_run_id })));
+}
+
+function Overview({ data, received, request, revision }) {
+  const { runtime, budget, schedule, delivery } = data;
+  const status = runtime.paused ? '已暂停' : runtime.running_run_id ? '执行中' :
+    runtime.gateway_loop_active ? '待评估' : '等待心跳';
+  return area('pa-overview',
     area('pa-summary',
-      area('pa-next', muted('预计下次运行'), h('strong', null, stamp(schedule.estimated_next_run_at)),
-        h(Countdown, { at: schedule.estimated_next_run_at, now: runtime.now, received }),
-        muted(reasonText[schedule.estimated_next_reason] || schedule.estimated_next_reason || '暂无预测原因')),
-      area('pa-schedule', metric('下次心跳', stamp(schedule.next_heartbeat_at)), metric('不应期解除', stamp(schedule.refractory_until)),
-        metric('最近预约', stamp(schedule.next_timer_at)), metric('下次周期汇报', stamp(schedule.next_report_at))),
-      area('pa-budget', muted('周期 Token 预算'), h('strong', null, count(budget.spent) + ' / ' + count(budget.cycle_tokens)),
-        area('pa-bar', h('i', { style: { width: clamp(100 * budget.spent / (budget.cycle_tokens || 1)) + '%' } })),
-        muted('单轮上限 ' + count(budget.run_tokens) + ' · 内务保底 ' + count(budget.reserve_tokens)),
-        muted('保底剩余 ' + count(budget.reserved_for_housekeeping) + ' · 配速 ×' + Number(budget.pacing.toFixed(3))))));
+      area('pa-stat', muted('预计下次运行'), h('strong', null,
+        h(Countdown, { at: schedule.estimated_next_run_at, now: runtime.now, received })),
+        muted(stamp(schedule.estimated_next_run_at)), muted(reasonText[schedule.estimated_next_reason] || schedule.estimated_next_reason)),
+      area('pa-stat', muted('预算配速'), h('strong', null, '×' + Number(budget.pacing.toFixed(3))),
+        muted(count(budget.spent) + ' / ' + count(budget.cycle_tokens) + ' Token'),
+        area('pa-bar', h('i', { style: { width: clamp(100 * budget.spent / (budget.cycle_tokens || 1)) + '%' } }))),
+      area('pa-stat', muted('推送状态'), h('strong', null, delivery.dry_run ? '观察模式' : '真实推送'),
+        muted(delivery.delivery_target || '尚未绑定目标'),
+        muted('最近 24 小时 · ' + delivery.sent_last_24h + ' / ' + delivery.max_messages + ' 条')),
+      area('pa-stat', muted('运行状态'), h('strong', { className: 'pa-status ' + (runtime.paused || !runtime.gateway_loop_active ? 'warn' : 'good') }, status),
+        muted(runtime.gateway_loop_active ? 'Gateway 心跳活跃' : 'Gateway 心跳未活跃'),
+        muted(runtime.quiet_active ? '当前为勿扰时段' : '当前可调度'), runtime.running_run_id && muted(runtime.running_run_id))),
+    h(Pressure, { data, request, revision }),
+    section('调度时间表', null, area('pa-grid', metric('下次心跳', stamp(schedule.next_heartbeat_at)),
+      metric('不应期解除', stamp(schedule.refractory_until)), metric('最近预约', stamp(schedule.next_timer_at)),
+      metric('下次周期汇报', stamp(schedule.next_report_at))),
+      muted('单轮上限 ' + count(budget.run_tokens) + ' Token · 内务保底 ' + count(budget.reserve_tokens) +
+        ' Token · 保底剩余 ' + count(budget.reserved_for_housekeeping) + ' Token')));
 }
 
 const lineColors = ['--pa-accent', '--pa-green', '--pa-gold', '--pa-blue', '--pa-purple', '--pa-red', '--pa-cyan'];
@@ -318,15 +402,16 @@ function IdeaForm({ idea, mutate, close }) {
       else form.reset();
     }
   }
-  return h('form', { onSubmit: save, className: 'pa-form' },
-    field('灵感正文', h('textarea', { name: 'text', rows: 2, required: true, defaultValue: idea?.text || '' })),
-    area('pa-actions', field('标签（逗号分隔）', h('input', { name: 'tags', defaultValue: (idea?.tags || []).join(', ') })),
-      submit(idea ? '保存编辑' : '新增灵感'), close && button('放弃编辑', close)));
+  return h('form', { onSubmit: save, className: 'pa-compose' },
+    field('灵感正文', idea ? h('textarea', { name: 'text', rows: 2, required: true, defaultValue: idea.text }) :
+      h('input', { name: 'text', required: true, placeholder: '记下一条灵感…' })),
+    field('标签', h('input', { name: 'tags', placeholder: '可选，逗号分隔', defaultValue: (idea?.tags || []).join(', ') })),
+    area('pa-actions', submit(idea ? '保存编辑' : '新增灵感'), close && button('放弃编辑', close)));
 }
 
 function Ideas({ data, mutate }) {
   const [editing, setEditing] = useState(null);
-  return section('Ideas 灵感看板', badge(data.ideas.length + ' / ' + data.idea_limit),
+  return section('灵感看板', badge(data.ideas.length + ' / ' + data.idea_limit),
     h(IdeaForm, { mutate }),
     ...data.ideas.map(idea => {
       const path = '/ideas/' + idea.id;
@@ -357,7 +442,7 @@ function ItemForm({ mutate }) {
       keywords: tags(values.get('keywords')), tags: tags(values.get('tags')), rss_sources: tags(values.get('sources')) };
     if (await mutate('/items', 'POST', body, '事项已创建')) form.reset();
   }
-  return h('details', { className: 'pa-disclosure' }, h('summary', null, '新建事项'),
+  return h('details', { className: 'pa-disclosure' }, h('summary', null, '＋ 新建事项'),
     h('form', { onSubmit: save, className: 'pa-form' },
       field('事项标题', h('input', { name: 'title', required: true })),
       area('pa-grid', field('截止时间（本地时间，可选）', h('input', { name: 'deadline', type: 'datetime-local' })),
@@ -400,14 +485,65 @@ function Items({ data, request, mutate }) {
     }), !data[tab].length && empty('此分组暂无事项。'));
 }
 
-const syncFields = [['sync_default_memory', '读取 default 记忆'], ['sync_default_conversation', '同步 default 最近对话'],
-  ['share_knowledge_to_default', '向 default 共享复核知识']];
+const syncFields = [['sync_default_memory', '只读同步 default 记忆'], ['sync_default_conversation', '只读同步 default 近期对话'],
+  ['share_knowledge_to_default', '在 default 引用复核知识']];
 const policyFields = [
   ['timezone', '调度时区'], ['quiet_start', '勿扰开始（小时）', 0, 23], ['quiet_end', '勿扰结束（小时）', 0, 23],
   ['max_messages', '24h 消息上限', 0], ['refractory_seconds', '不应期（秒）', 1],
-  ['cycle_tokens', '周期 Token 预算', 0], ['run_tokens', '单轮 Token 上限', 1], ['reserve_tokens', '内务保底 Token', 0],
+  ['cycle_tokens', '周期 Token 预算', 1], ['run_tokens', '单轮 Token 上限', 1], ['reserve_tokens', '内务保底 Token', 0],
   ['tick_seconds', '心跳间隔（秒）', 1]
 ];
+
+const setupPolicyFields = policyFields.filter(([key]) => key !== 'tick_seconds' && key !== 'refractory_seconds');
+
+function SetupWizard({ data, mutate, writing }) {
+  const { setup, delivery, policy, sources } = data;
+  const [localTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+  const [inherit, setInherit] = useState(true);
+  const [dryRun, setDryRun] = useState(true);
+  const defaultTarget = delivery.delivery_target || (delivery.available_targets.length === 1 ? delivery.available_targets[0] : '');
+  async function apply(event) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    const body = {
+      inherit_default_model: inherit,
+      sync: Object.fromEntries(syncFields.map(([key]) => [key, values.has(key)])),
+      delivery: { delivery_target: values.get('delivery_target').trim() || null, dry_run: dryRun },
+      policy: Object.fromEntries(setupPolicyFields.map(([key]) =>
+        [key, key === 'timezone' ? values.get(key).trim() : Number(values.get(key))])),
+      sources: Object.fromEntries(Object.keys(sources).map(key => [key, values.has('source-' + key)]))
+    };
+    if (!inherit) {
+      body.model = values.get('model').trim();
+      body.provider = values.get('provider').trim() || null;
+    }
+    await mutate('/setup', 'POST', body, '主动调度已初始化');
+  }
+  return h('section', { className: 'pa-setup pa-card', 'aria-label': '初始化主动调度' },
+    area('pa-intro', h('h2', null, '启用主动调度'),
+      h('p', null, '将自动创建唯一专属 proactive 智能体。日常对话继续留在 default，后台研究和事项跟进由 proactive 完成。'),
+      area('pa-route', muted('default 的 Provider / 模型'),
+        h('strong', null, [setup.default_provider || '默认 Provider', setup.default_model || '默认模型'].join(' / ')))),
+    h('form', { onSubmit: apply, className: 'pa-setup-form' },
+      h('label', { className: 'pa-switch' }, '继承 default 模型',
+        h('input', { type: 'checkbox', checked: inherit, onChange: e => setInherit(e.target.checked) })),
+      !inherit && area('pa-grid', field('Provider', h('input', { name: 'provider', placeholder: '自动选择', defaultValue: setup.default_provider || '' })),
+        field('模型', h('input', { name: 'model', required: true, defaultValue: setup.default_model || '' }))),
+      ...syncFields.map(([key, label]) => h('label', { key, className: 'pa-switch' }, label,
+        h('input', { type: 'checkbox', name: key, defaultChecked: setup[key] }))),
+      field('default 私聊推送目标', h('input', { name: 'delivery_target', list: 'pa-setup-targets', defaultValue: defaultTarget,
+        placeholder: dryRun ? '选择或输入，观察模式下可留空' : '选择或输入私聊目标', required: !dryRun })),
+      h('datalist', { id: 'pa-setup-targets' }, ...delivery.available_targets.map(t => h('option', { key: t, value: t }))),
+      h('label', { className: 'pa-switch' }, '观察模式（仅记录推送）',
+        h('input', { type: 'checkbox', checked: dryRun, onChange: e => setDryRun(e.target.checked) })),
+      h('details', { className: 'pa-disclosure' }, h('summary', null, '高级设置 · 预算、勿扰与 RSS'),
+        area('pa-grid', ...setupPolicyFields.map(([key, label, min, max]) =>
+          h('label', { key, className: 'pa-field' }, label, h('input', { name: key, defaultValue: key === 'timezone' ? localTimezone : policy[key],
+            type: min == null ? 'text' : 'number', min, max, required: true })))),
+        h('h3', null, '内置 RSS 源'), ...Object.entries(sources).map(([key, source]) =>
+          h('label', { key, className: 'pa-switch' }, key, h('input', { name: 'source-' + key, type: 'checkbox', defaultChecked: source.enabled })))),
+      h('div', { className: 'pa-setup-footer' }, submit(writing ? '正在初始化…' : '一键初始化主动调度'))));
+}
 
 function Policy({ data, save }) {
   // Keep only edits locally so polling can update untouched fields.
@@ -458,6 +594,10 @@ function Settings({ data, mutate }) {
         h('option', { value: '' }, '手动输入'), ...delivery.available_targets.map(t => h('option', { key: t, value: t }, t)))),
       field('投递目标', h('input', { value: target ?? delivery.delivery_target ?? '', onChange: e => setTarget(e.target.value) })),
       h('button', { type: 'submit', disabled: target === null }, '保存目标')),
+    h('h3', null, '专属智能体'),
+    muted('proactive 当前使用 · ' + ([data.setup.worker_provider, data.setup.worker_model].filter(Boolean).join(' / ') || '默认模型')),
+    area('pa-actions', button('重新同步 default 配置到 proactive',
+      () => mutate('/setup', 'POST', { inherit_default_model: true }, '已同步 default 配置'))),
     h('h3', null, 'default 记忆与对话'), ...syncFields.map(([key, label]) => h('div', { key },
       toggle(label, data.setup[key], checked => save({ sync: { [key]: checked } })))),
     h('h3', null, '内置 RSS 源'), ...Object.entries(data.sources).map(([key, source]) =>
@@ -489,12 +629,12 @@ function Records({ data }) {
     disclosure('完整状态 JSON', h('pre', null, JSON.stringify(data, null, 2))));
 }
 
-const workspaces = [['ideas', '灵感看板', Ideas], ['items', '事项与笔记', Items],
+const workspaces = [['overview', '概览与压力', Overview], ['ideas', '灵感看板', Ideas], ['items', '事项与笔记', Items],
   ['config', '推送与配置', Settings], ['records', '状态与日志', Records]];
 
 function ProactivePage({ request }) {
   const state = useRead(request, '/state', 30000);
-  const [workspace, setWorkspace] = useState('ideas');
+  const [workspace, setWorkspace] = useState('overview');
   const [revision, setRevision] = useState(0);
   const [writing, setWriting] = useState(false);
   const [notice, setNotice] = useState(null);
@@ -510,32 +650,31 @@ function ProactivePage({ request }) {
     setWriting(true);
     setNotice(null);
     try {
-      await request(path, { method, body });
-      setNotice({ message });
+      const result = await request(path, { method, body });
+      setNotice({ message: result?.needs_gateway_restart ? message + '。重启一次 Gateway 即可生效。' : message });
       await refresh();
       return true;
     } catch (error) {
-      setNotice({ error: true, message: error.message || String(error) });
+      setNotice({ error: true, message: errorText(error) });
       return false;
     } finally {
       lock.current = false;
       setWriting(false);
     }
   }
+  const data = state.data;
+  const ready = data?.setup.initialized;
   const View = workspaces.find(([id]) => id === workspace)[2];
   return h('main', { className: rootClass, lang: 'zh-CN' }, pageStyles,
     area('pa-content',
-      !state.data && h('h1', null, '主动调度'),
-      state.error && h(ReadError, { label: '无法读取调度状态，请检查插件后端是否启用', error: state.error, retry: refresh }),
-      !state.data && !state.error && empty('正在读取调度状态…'),
-      state.data && h(Overview, { data: state.data, received: state.received, busy, refresh, mutate }),
+      h('header', { className: 'pa-header' }, h('h1', null, '主动调度'),
+        h('p', null, '管理后台研究、灵感与待办事项，掌握下一次调度的时机。')),
+      state.error && h(ReadError, { label: '读取调度状态', error: state.error, retry: refresh }),
       notice && h('div', { className: notice.error ? 'pa-error' : 'pa-notice', role: notice.error ? 'alert' : 'status' }, notice.message),
-      state.data && h(Pressure, { data: state.data, request, revision }),
-      state.data && area('pa-workspace',
-        h('nav', { className: 'pa-nav', 'aria-label': '主动调度工作台' }, ...workspaces.map(([id, label]) =>
-          button(label, () => setWorkspace(id), { key: id, 'aria-pressed': workspace === id }))),
-        h('fieldset', { className: 'pa-controls', disabled: busy, 'aria-busy': writing },
-          h(View, { data: state.data, mutate, request })))));
+      !data && !state.error && empty('正在读取调度状态…'),
+      ready && h(Navigation, { data, workspace, setWorkspace, mutate, busy, refresh }),
+      data && h('fieldset', { className: 'pa-controls', disabled: busy, 'aria-busy': writing },
+        ready ? h(View, { data, received: state.received, mutate, request, revision }) : h(SetupWizard, { data, mutate, writing }))));
 }
 
 function DesktopPage({ ctx }) {

@@ -94,6 +94,7 @@ def state(store, engine, now=None):
         sent = store.db.execute("SELECT count(*) FROM deliveries WHERE at>?", (now - 86400,)).fetchone()[0]
         return {
             "setup": {"initialized": store.get("initialized", False), "worker_profile": setup.WORKER,
+                      **setup.default_route_info(store.data_dir.parents[1]),
                       **{k: store.get(k, True) for k in setup.SYNC}},
             "runtime": {"paused": board["paused"], "quiet_active": engine._quiet(now),
                         "running_run_id": snap["running"], "gateway_loop_active": gateway_active(store),

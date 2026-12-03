@@ -14,7 +14,8 @@ WEB = DASHBOARD / "dist" / "index.js"
 NODE = os.environ.get("NODE_BINARY") or shutil.which("node")
 STATE = {
     "setup": {
-        "initialized": True, "worker_profile": "proactive", "sync_default_memory": True,
+        "initialized": False, "worker_profile": "proactive", "default_provider": "deepseek",
+        "default_model": "deepseek-flash", "worker_provider": None, "worker_model": None, "sync_default_memory": True,
         "sync_default_conversation": False, "share_knowledge_to_default": True,
     },
     "runtime": {
@@ -63,6 +64,7 @@ const { mode, file, state } = JSON.parse(readFileSync(0, 'utf8'));
 const source = readFileSync(file, 'utf8');
 const calls = [];
 let offline = true;
+let rejectSetup = true;
 const history = {
   labels: { curiosity: '好奇探索', '1': '跟进发布' },
   series: [
@@ -77,6 +79,18 @@ async function rest(path, options = {}) {
   if (path === '/state') {
     if (offline) throw Error('backend unavailable');
     return state;
+  }
+  if (path === '/setup') {
+    assert.equal(method, 'POST');
+    if (rejectSetup) {
+      rejectSetup = false;
+      throw Error(mode === 'desktop' ? "Error invoking remote method 'hermes:api': Error: 409: " +
+        JSON.stringify({ detail: '私聊目标不可用' }) : '私聊目标不可用');
+    }
+    const restart = !state.setup.initialized;
+    Object.assign(state.setup, { initialized: true, worker_model: options.body.model || state.setup.default_model,
+      worker_provider: options.body.provider || state.setup.default_provider });
+    return { initialized: true, needs_gateway_restart: restart, gateway_started: !restart };
   }
   if (path.startsWith('/pressure-history?hours=')) return path.endsWith('=12') ? { labels: {}, series: [] } : history;
   if (path === '/items/1/note') return { id: 1, note: '- [finding] 已复核\n- [blocker] 等待数据' };
@@ -149,15 +163,32 @@ function* walk(node) {
 }
 const nodes = type => [...walk(tree)].filter(n => n.type === type);
 const content = node => typeof node === 'string' ? node : node.children.map(content).join('');
+const visibleCopy = () => nodes('main')[0].children.filter(n => n.type !== 'style').map(content).join('');
 const includes = label => assert.ok(content(tree).includes(label), label);
 const byButton = label => {
-  const btn = nodes('button').find(n => content(n) === label);
+  const btn = nodes('button').find(n => content(n) === label ||
+    (n.children[0] === label && n.children.some(child => child?.props?.className === 'pa-count')));
   assert.ok(btn, label);
   return btn;
 };
 async function click(label) { await byButton(label).props.onClick(); await update(); }
-async function fillForm(label, values) {
+async function toggle(label, checked) {
+  const row = nodes('label').find(n => content(n) === label);
+  assert.ok(row, label);
+  await [...walk(row)].find(n => n.type === 'input').props.onChange({ target: { checked } });
+  await update();
+}
+async function fillForm(label, edits = {}) {
   const form = nodes('form').find(n => [...walk(n)].includes(byButton(label)));
+  const values = {};
+  for (const { type, props } of walk(form)) {
+    if (!['input', 'textarea', 'select'].includes(type) || !props.name) continue;
+    if (props.type === 'checkbox') {
+      if (props.checked ?? props.defaultChecked) values[props.name] = 'on';
+    } else values[props.name] = String(props.value ?? props.defaultValue ?? '');
+  }
+  Object.assign(values, edits);
+  for (const key of Object.keys(edits)) if (edits[key] === null) delete values[key];
   await form.props.onSubmit({ preventDefault() {}, currentTarget: { values, reset() {} } });
   await update();
 }
@@ -218,10 +249,40 @@ async function main() {
   includes('backend unavailable');
   offline = false;
   await click('重试');
+  includes('deepseek / deepseek-flash');
+  includes('唯一专属 proactive 智能体');
+  assert.ok(!visibleCopy().includes('立即评估'));
+  assert.ok(!visibleCopy().includes('100,000'));
+  assert.equal(calls.filter(c => c.path.startsWith('/pressure-history')).length, 0);
+  assert.equal(nodes('input').filter(n => n.props.name === 'model').length, 0);
+  const start = '一键初始化主动调度';
+  const expected = {
+    inherit_default_model: true,
+    sync: { sync_default_memory: true, sync_default_conversation: false, share_knowledge_to_default: true },
+    delivery: { delivery_target: state.delivery.delivery_target, dry_run: true },
+    policy: { timezone: 'America/New_York', quiet_start: 22, quiet_end: 8, max_messages: 3,
+      cycle_tokens: 100000, run_tokens: 35000, reserve_tokens: 8000 }, sources: { 'hermes-releases': true }
+  };
+  await fillForm(start);
+  sent('/setup', 'POST', expected);
+  assert.equal(nodes('div').find(n => n.props.role === 'alert').children[0], '私聊目标不可用');
+  assert.ok(!visibleCopy().includes('hermes:api'));
+  assert.equal(nodes('nav').length, 0);
+  await toggle('继承 default 模型', false);
+  await toggle('观察模式（仅记录推送）', false);
+  assert.equal(nodes('input').find(n => n.props.name === 'delivery_target').props.required, true);
+  await fillForm(start, { model: ' custom-model ', provider: ' custom-provider ', delivery_target: 'test:456',
+    sync_default_memory: null, 'source-hermes-releases': null, timezone: 'Europe/Paris', max_messages: '5' });
+  sent('/setup', 'POST', { ...expected, inherit_default_model: false,
+    sync: { ...expected.sync, sync_default_memory: false }, delivery: { delivery_target: 'test:456', dry_run: false },
+    policy: { ...expected.policy, timezone: 'Europe/Paris', max_messages: 5 }, sources: { 'hermes-releases': false }, model: 'custom-model', provider: 'custom-provider' });
+  includes('重启一次 Gateway');
+  assert.ok(!visibleCopy().includes(start));
+  assert.equal(nodes('nav').length, 1);
+  assert.equal(nodes('button').filter(n => n.props['aria-current'] === 'page')[0].children[0], '概览与压力');
   includes('Gateway 心跳活跃');
   includes('12,400 / 100,000');
   includes('run-41');
-  includes('研究发布记录');
   if (mode === 'desktop') assert.match(nodes('main')[0].props.className, /h-full overflow-y-auto/);
   assert.equal(nodes('circle').length, 1);
   const paths = nodes('path');
@@ -238,6 +299,9 @@ async function main() {
   }
   await click('立即评估');
   sent('/control', 'POST', { action: 'tick' });
+  await click('灵感看板');
+  includes('研究发布记录');
+  assert.equal(nodes('textarea').length, 0);
   await fillForm('新增灵感', { text: ' 新想法 ', tags: '技术,技术，发布' });
   sent('/ideas', 'POST', { text: '新想法', tags: ['技术', '发布'] });
   await click('编辑');
@@ -260,14 +324,14 @@ async function main() {
   await click('等待休眠 (0)');
   includes('此分组暂无事项');
   await click('推送与配置');
+  includes('custom-provider / custom-model');
+  await click('重新同步 default 配置到 proactive');
+  sent('/setup', 'POST', { inherit_default_model: true });
+  assert.ok(!visibleCopy().includes('重启一次 Gateway'));
+  includes('deepseek / deepseek-flash');
   await click('切换为真实推送');
   sent('/config', 'PUT', { delivery: { dry_run: false } });
-  const toggle = async (label, checked) => {
-    const row = nodes('label').find(n => content(n) === label);
-    await [...walk(row)].find(n => n.type === 'input').props.onChange({ target: { checked } });
-    await update();
-  };
-  await toggle('读取 default 记忆', false);
+  await toggle('只读同步 default 记忆', false);
   sent('/config', 'PUT', { sync: { sync_default_memory: false } });
   await toggle('hermes-releases', false);
   sent('/config', 'PUT', { sources: { 'hermes-releases': false } });
@@ -290,7 +354,7 @@ class FrontendBundleTests(unittest.TestCase):
     def test_dashboard_manifest(self):
         manifest = json.loads((DASHBOARD / "manifest.json").read_text())
         expected = {
-            "name": "proactive-agent", "label": "Proactive", "icon": "Activity",
+            "name": "proactive-agent", "label": "主动调度", "icon": "Activity",
             "tab": {"path": "/proactive", "position": "after:skills"},
             "entry": "dist/index.js", "css": "dist/style.css", "api": "plugin_api.py",
         }
@@ -323,7 +387,7 @@ class FrontendBundleTests(unittest.TestCase):
                 result = subprocess.run(
                     [NODE, "--no-warnings", "--experimental-vm-modules", "-e", HOST_SMOKE],
                     input=json.dumps({"mode": mode, "file": str(bundle), "state": STATE}),
-                    text=True, capture_output=True, timeout=20,
+                    text=True, capture_output=True, timeout=20, env={**os.environ, "TZ": "America/New_York"},
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 

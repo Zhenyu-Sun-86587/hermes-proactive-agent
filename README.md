@@ -2,26 +2,26 @@
 
 Hermes 在专属的 `proactive` Profile 中研究交办事项、记录发现，并按预算整理笔记。日常聊天和消息投递都走 `default`。Gateway 内的心跳用 SQLite、RSS 和本地时钟判断是否唤醒，每次心跳本身消耗 0 Token。
 
-## 三步安装
+## 安装与初始化
 
-在使用 Hermes 的账户或容器内执行。第三步会创建或更新唯一的 `proactive` Profile，并安装 Gateway 启动 Hook。
+在 `default` 安装并启用插件后，直接打开 Hermes Desktop 或 Web Dashboard 的主动研究面板。确认页面显示的模型和 Provider，点击 **「一键初始化主动调度」** 即可完成初始化，全程无需打开终端。
+
+面板会创建唯一的 `proactive` Profile，安装 Gateway 启动 Hook，并在当前进程已连接 Gateway 事件循环时立即启动心跳。若面板提示需要重启，请启动或重启一次 Gateway。在「推送与配置」中可重新同步 `default` 的配置和凭据到同一个 Profile。
+
+向导默认继承 `default` 的模型、Provider、Web 搜索设置和 `.env`，也可单独指定模型。三个开关分别控制只读访问 `memories/USER.md` 和 `MEMORY.md`、读取近期本地或绑定私聊的对话，以及将复核后的知识摘要带回日常会话。推送目标来自默认数据卷 `$HERMES_HOME/channel_directory.json` 中的私聊。初始为观察模式，研究仍受模型预算约束。重复运行向导可调整配置。
+
+无界面的 VPS/Docker 可通过 CLI 安装并运行同一套初始化逻辑。`hermes proactive setup` 提供交互向导，添加 `--yes` 可非交互执行。
 
 ```bash
 hermes -p default plugins install Zhenyu-Sun-86587/hermes-proactive-agent --no-enable
 hermes -p default plugins enable proactive-agent
-hermes -p default proactive setup
-```
-
-向导默认继承 `default` 的模型、Provider、Web 搜索设置和 `.env`，也可单独指定模型。三个开关分别控制只读访问 `memories/USER.md` 和 `MEMORY.md`、读取近期本地或绑定私聊的对话，以及将复核后的知识摘要带回日常会话。推送目标来自默认数据卷 `$HERMES_HOME/channel_directory.json` 中的私聊。初始为观察模式，研究仍受模型预算约束。重复运行向导可调整配置。
-
-VPS/Docker 可用下面的非交互命令替代第三步。默认 24 小时预算为 100,000 Token，单轮最多 35,000，预留 8,000 给内务。勿扰时段默认为 UTC 22 点至次日 8 点，24 小时最多推送 3 条。
-
-```bash
 hermes proactive setup --yes --timezone Asia/Shanghai
 hermes gateway
 ```
 
-运行中的 Gateway 需重启一次以加载新安装的启动 Hook。使用 Hermes 默认的进程内插件模式。将整个 `$HERMES_HOME` 挂载为持久卷。共享 SQLite、摘要和锁保存在 `plugin-data/proactive-agent/`，会话保存在 `profiles/proactive/`。Docker 重启后内核释放旧锁，Gateway 从现有账本恢复。正常运行只需一个 Gateway 进程。
+默认 24 小时预算为 100,000 Token，单轮最多 35,000，预留 8,000 给内务。默认勿扰时段为 UTC 22 点至次日 8 点，24 小时最多推送 3 条。以上命令将时区设为上海。
+
+使用 Hermes 默认的进程内插件模式。将整个 `$HERMES_HOME` 挂载为持久卷。共享 SQLite、摘要和锁保存在 `plugin-data/proactive-agent/`，会话保存在 `profiles/proactive/`。Docker 重启后内核释放旧锁，Gateway 从现有账本恢复。正常运行只需一个 Gateway 进程。
 
 ## 在 default 中使用
 

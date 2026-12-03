@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from hermes_cli.config import split_model_config_default
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from hermes_yaml import safe_dump, safe_load
 
@@ -121,6 +122,30 @@ def _config(home):
     return (safe_load(path.read_text()) or {}) if path.is_file() else {}
 
 
+def _model_route(config):
+    route = config.get("model", {})
+    route = dict(route) if isinstance(route, dict) else {"default": route}
+    model, nested_provider = split_model_config_default(
+        route.get("default") or route.get("model") or route.get("name"))
+    for key in ("default", "model", "name"):
+        route.pop(key, None)
+    if model:
+        route["default"] = model
+    provider = route.get("provider")
+    if nested_provider and provider in (None, "", "auto"):
+        provider = nested_provider
+    if provider or config.get("provider"):
+        route["provider"] = provider or config["provider"]
+    return route
+
+
+def default_route_info(root):
+    default = _model_route(_config(root))
+    worker = _model_route(_config(root / "profiles" / WORKER))
+    return {"default_model": default.get("default"), "default_provider": default.get("provider"),
+            "worker_model": worker.get("default"), "worker_provider": worker.get("provider")}
+
+
 def _enable(config):
     plugins = config.setdefault("plugins", {})
     enabled = plugins.setdefault("enabled", [])
@@ -151,20 +176,21 @@ def _install(root, model, provider):
             raise ValueError(f"conflicting plugin installation at {link}")
     default = _config(root)
     config = _config(worker)
-    for key in ("model", "providers", "custom_providers", "fallback_providers", "fallback_model", "web",
+    for key in ("providers", "custom_providers", "fallback_providers", "fallback_model", "web",
                 "web_search", "search"):
         if key in default:
             config[key] = default[key]
         else:
             config.pop(key, None)
-    if model or provider:
-        route = config.get("model", {})
-        route = dict(route) if isinstance(route, dict) else {"default": route}
-        if model:
-            route["default"] = model
-        if provider and provider != route.get("provider"):
-            route = {"default": route.get("default"), "provider": provider}
+    route = _model_route(default)
+    if model:
+        route["default"] = model
+    if provider and provider != route.get("provider"):
+        route = {"default": route.get("default"), "provider": provider}
+    if route:
         config["model"] = route
+    else:
+        config.pop("model", None)
     # Shared .env credentials must not start duplicate messaging adapters under the worker.
     platforms = {p.value for p in Platform if p != Platform.LOCAL} | set(default.get("platforms", {}))
     for name in sorted(platforms - {"local"}):
@@ -183,8 +209,8 @@ def _install(root, model, provider):
         if not task.get("reasoning_effort") and "reasoning" not in extra:
             extra.setdefault("thinking", {"type": "disabled"})
     _write_config(worker, config)
-    if (root / ".env").is_file():
-        _atomic(worker / ".env", (root / ".env").read_bytes())
+    env = root / ".env"
+    _atomic(worker / ".env", env.read_bytes() if env.is_file() else b"")
     if (PLUGIN not in default.get("plugins", {}).get("enabled", [])
             or PLUGIN in default.get("plugins", {}).get("disabled", [])):
         _enable(default)
@@ -195,14 +221,29 @@ def _install(root, model, provider):
     _atomic(hook / "HOOK.yaml", b"name: proactive-agent-autostart\nevents: ['gateway:startup']\n")
 
 
-def run(store, engine, args):
+def _sole_target(available):
+    return available[0] if len(available) == 1 else None
+
+
+def apply_setup(store, engine, values, *, model=None, provider=None):
     from .control import update_config
 
     root = store.data_dir.parents[1]
+    with store.transaction():
+        delivery = dict(values.get("delivery", {}))
+        if not store.get("initialized") and "delivery_target" not in delivery:
+            delivery["delivery_target"] = _sole_target(targets(root))
+        update_config(store, engine, {**values, "delivery": delivery})
+        _install(root, model, provider)
+        for key in SYNC:
+            store.set(key, store.get(key, True))
+        store.set("worker_profile", WORKER)
+        store.set("initialized", True)
+        return dict(initialized=True, worker_profile=WORKER, dry_run=store.get("dry_run", True))
+
+
+def run(store, engine, args):
     values = options(args)
-    available = targets(root)
-    if not store.get("initialized") and "delivery_target" not in values["delivery"]:
-        values["delivery"]["delivery_target"] = available[0] if len(available) == 1 else None
     model, provider = args.model, args.provider
     if not args.yes:
         from hermes_cli.setup import prompt, prompt_choice, prompt_yes_no
@@ -215,7 +256,9 @@ def run(store, engine, args):
         for key, label in zip(SYNC, labels):
             values["sync"].setdefault(key, store.get(key, True))
             values["sync"][key] = prompt_yes_no(label, default=values["sync"][key])
-        target = values["delivery"].get("delivery_target", store.get("delivery_target"))
+        available = targets(store.data_dir.parents[1])
+        suggested = store.get("delivery_target") if store.get("initialized") else _sole_target(available)
+        target = values["delivery"].get("delivery_target", suggested)
         choices = [None, *sorted(set(available) | ({target} if target else set()))]
         index = prompt_choice("default 的私聊推送目标", [c or "暂不绑定" for c in choices],
                               default=choices.index(target))
@@ -230,11 +273,4 @@ def run(store, engine, args):
             values["policy"][key] = type(value)(prompt(label, default=str(value)))
         for name, enabled in engine.snapshot()["sources"].items():
             values["sources"][name] = prompt_yes_no(f"启用 {name}", default=values["sources"].get(name, enabled))
-    with store.transaction():
-        update_config(store, engine, values)
-        _install(root, model, provider)
-        for key in SYNC:
-            store.set(key, store.get(key, True))
-        store.set("worker_profile", WORKER)
-        store.set("initialized", True)
-    return dict(initialized=True, worker_profile=WORKER, dry_run=store.get("dry_run", True))
+    return apply_setup(store, engine, values, model=model, provider=provider)

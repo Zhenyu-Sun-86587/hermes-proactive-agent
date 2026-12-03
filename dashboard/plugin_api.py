@@ -6,13 +6,14 @@ import sys
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from hermes_cli.chat_launch import hermes_command
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from typing_extensions import TypedDict
 
 # Hermes loads this file as a standalone module. Give sibling modules package-relative
 # imports rooted at this particular installation (a process can serve multiple homes).
@@ -92,27 +93,52 @@ class SchedulerAction(Body):
     action: Literal["pause", "resume", "stop", "tick"]
 
 
-class PolicyUpdate(Body):
-    timezone: str | None = None
-    quiet_start: int | None = None
-    quiet_end: int | None = None
-    max_messages: int | None = None
-    mode: Literal["pressure", "heartbeat"] | None = None
-    cycle_tokens: int | None = None
-    run_tokens: int | None = None
-    reserve_tokens: int | None = None
-    refractory_seconds: int | None = None
+class SetupPolicy(TypedDict, total=False):
+    timezone: str
+    quiet_start: int
+    quiet_end: int
+    max_messages: int
+    cycle_tokens: int
+    run_tokens: int
+    reserve_tokens: int
 
 
-class Delivery(Body):
-    delivery_target: str | None = None
-    dry_run: bool | None = None
+class PolicyUpdate(SetupPolicy, total=False):
+    mode: Literal["pressure", "heartbeat"]
+    refractory_seconds: int
 
 
-class Sync(Body):
-    sync_default_memory: bool | None = None
-    sync_default_conversation: bool | None = None
-    share_knowledge_to_default: bool | None = None
+class Delivery(TypedDict, total=False):
+    delivery_target: str | None
+    dry_run: bool
+
+
+class Sync(TypedDict, total=False):
+    sync_default_memory: bool
+    sync_default_conversation: bool
+    share_knowledge_to_default: bool
+
+
+RouteName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class SetupRequest(Body):
+    model_config = ConfigDict(strict=True)
+    inherit_default_model: bool = True
+    model: RouteName | None = None
+    provider: RouteName | None = None
+    policy: SetupPolicy = Field(default_factory=dict)
+    delivery: Delivery = Field(default_factory=dict)
+    sync: Sync = Field(default_factory=dict)
+    sources: dict[str, bool] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_route(self):
+        if self.inherit_default_model and (self.model or self.provider):
+            raise ValueError("自定义模型或 Provider 时请关闭继承 default 模型")
+        if not self.inherit_default_model and not self.model:
+            raise ValueError("请填写自定义模型名")
+        return self
 
 
 class Config(Body):
@@ -127,6 +153,15 @@ class Config(Body):
 def state():
     with opened() as (store, engine):
         return control.state(store, engine)
+
+
+@router.post("/setup")
+def initialize(body: SetupRequest):
+    values = body.model_dump(include={"policy", "delivery", "sync", "sources"})
+    with opened() as (store, engine):
+        result = setup.apply_setup(store, engine, values, model=body.model, provider=body.provider)
+        started = gateway_loop.start_if_online(store)
+    return {**result, "gateway_started": started, "needs_gateway_restart": not started}
 
 
 @router.get("/pressure-history")
@@ -185,7 +220,7 @@ def scheduler(body: SchedulerAction):
     else:
         with opened() as (store, _):
             if not store.get("initialized"):
-                raise HTTPException(409, "请先运行 hermes proactive setup")
+                raise HTTPException(409, "请先在面板中点击「一键初始化主动调度」")
             if gateway_loop.request_tick(store):
                 result = {"queued": True}
             else:
@@ -200,10 +235,7 @@ def scheduler(body: SchedulerAction):
 @router.put("/config")
 def configure(body: Config):
     values = body.model_dump(exclude_unset=True)
-    for key, group in values.items():
-        if group is None or isinstance(group, dict) and any(
-            v is None and (key, k) != ("delivery", "delivery_target") for k, v in group.items()
-        ):
-            raise ValueError("configuration fields must have values")
+    if any(group is None for group in values.values()):
+        raise ValueError("configuration fields must have values")
     with opened() as (store, engine):
         return control.update_config(store, engine, values)

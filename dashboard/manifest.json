@@ -1,7 +1,7 @@
 {
   "name": "proactive-agent",
-  "label": "Proactive",
-  "description": "主动调度、压力曲线、灵感与研究事项",
+  "label": "主动调度",
+  "description": "初始化主动调度，查看运行压力，管理灵感、事项与推送配置",
   "icon": "Activity",
   "version": "0.2.0",
   "tab": {

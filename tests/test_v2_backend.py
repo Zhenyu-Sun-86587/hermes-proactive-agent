@@ -166,6 +166,114 @@ def api(home):
         yield client
 
 
+def test_dashboard_setup_inherits_and_resyncs(api, home):
+    initial = api.get("state").json()["setup"]
+    assert initial == {"initialized": False, "worker_profile": "proactive",
+                       "default_model": "test", "default_provider": "custom",
+                       "worker_model": None, "worker_provider": None, **dict.fromkeys(setup.SYNC, True)}
+    worker = home / "profiles/proactive"
+    assert not worker.exists()
+    assert api.post("setup", json={}).json() == {
+        "initialized": True, "worker_profile": "proactive", "dry_run": True,
+        "gateway_started": False, "needs_gateway_restart": True}
+    state = api.get("state").json()
+    assert state["setup"] == {**initial, "initialized": True, "worker_model": "test",
+                              "worker_provider": "custom"}
+    assert state["delivery"]["delivery_target"] == "telegram:123:42"
+    assert state["delivery"]["dry_run"] and state["policy"]["timezone"] == "UTC"
+    assert (worker / ".env").stat().st_mode & 0o777 == 0o600
+    assert (home / "hooks/proactive-agent-autostart/handler.py").is_file()
+
+    custom = {"inherit_default_model": False, "model": "worker-only", "provider": "other",
+              "delivery": {"dry_run": False}, "sync": {"sync_default_memory": False},
+              "policy": {"timezone": "Asia/Shanghai", "max_messages": 2}, "sources": {"hacker-news": False}}
+    assert api.post("setup", json=custom).json()["dry_run"] is False
+    state = api.get("state").json()
+    assert state["setup"] == {**initial, "initialized": True, "worker_model": "worker-only",
+                              "worker_provider": "other", "sync_default_memory": False}
+    assert safe_load((worker / "config.yaml").read_text())["model"] == {"default": "worker-only", "provider": "other"}
+    assert state["policy"]["timezone"] == "Asia/Shanghai" and state["policy"]["max_messages"] == 2
+    assert not state["sources"]["hacker-news"]["enabled"]
+
+    (home / "config.yaml").write_text("model: refreshed\nprovider: legacy\n")
+    (home / ".env").write_text("TEST_KEY=refreshed-fixture\n")
+    with integration.user_store(None) as store, gateway_loop.scheduler_lock(store.data_dir, "gateway"):
+        result = api.post("setup", json={}).json()
+        assert result["gateway_started"] and not result["needs_gateway_restart"] and not result["dry_run"]
+    assert list((home / "profiles").iterdir()) == [worker]
+    assert (worker / ".env").read_bytes() == (home / ".env").read_bytes()
+    assert (worker / ".env").stat().st_mode & 0o777 == 0o600
+    state = api.get("state").json()
+    assert state["setup"]["worker_model"] == state["setup"]["default_model"] == "refreshed"
+    assert state["setup"]["worker_provider"] == state["setup"]["default_provider"] == "legacy"
+    assert not state["setup"]["sync_default_memory"] and state["policy"]["max_messages"] == 2
+
+
+def test_dashboard_setup_explicitly_unbound_without_env(api, home):
+    (home / ".env").unlink()
+    (home / "config.yaml").write_text(
+        "model: {default: {provider: custom, model: preview}, api_key: fixture-only}\n")
+    result = api.post("setup", json={"inherit_default_model": True, "model": None, "provider": None,
+                                     "delivery": {"delivery_target": None}}).json()
+    assert result["initialized"]
+    state = api.get("state").json()
+    assert state["delivery"]["delivery_target"] is None
+    assert state["setup"]["default_model"] == state["setup"]["worker_model"] == "preview"
+    assert state["setup"]["default_provider"] == state["setup"]["worker_provider"] == "custom"
+    assert "fixture-only" not in json.dumps(state)
+    worker_env = home / "profiles/proactive/.env"
+    assert worker_env.read_bytes() == b"" and worker_env.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("invalid", [
+    {"worker_profile": "another"}, {"inherit_default_model": "false"}, {"inherit_default_model": False},
+    {"inherit_default_model": False, "model": "  "}, {"inherit_default_model": True, "model": "other"},
+    {"sync": {"sync_default_memory": "false"}}, {"sync": {"extra": True}}, {"sync": None},
+    {"policy": {"cycle_tokens": "50000"}}, {"policy": {"quiet_end": None}}, {"policy": {"quiet_start": 24}},
+    {"delivery": {"dry_run": 0}}, {"delivery": {"delivery_target": None, "dry_run": False}},
+    {"sources": {"hermes-releases": 1}}, {"sources": {"unknown": True}},
+])
+def test_dashboard_setup_rejects_invalid_input(api, home, invalid):
+    response = api.post("setup", json=invalid)
+    assert response.status_code in (400, 422) and isinstance(response.json()["detail"], str)
+    assert not api.get("state").json()["setup"]["initialized"]
+    assert not (home / "profiles").exists()
+
+
+def test_dashboard_setup_starts_live_gateway_once(api, monkeypatch):
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        called = asyncio.Event()
+        tasks, unload = [], []
+
+        def spawn(coro, **kwargs):
+            assert asyncio.get_running_loop() is loop
+            task = loop.create_task(coro, **kwargs)
+            tasks.append(task)
+            return task
+
+        def heartbeat(ctx, store, stopping):
+            assert store.get("initialized")
+            loop.call_soon_threadsafe(called.set)
+
+        monkeypatch.setattr(runner, "heartbeat", heartbeat)
+        gateway_loop.register(SimpleNamespace(spawn_task=spawn, on_unload=unload.append))
+        monkeypatch.setitem(sys.modules, gateway_loop.STARTED_GATEWAY, SimpleNamespace(loop=loop))
+        try:
+            for _ in range(2):
+                response = await asyncio.to_thread(api.post, "setup", json={})
+                assert response.json() == {"initialized": True, "worker_profile": "proactive",
+                                           "dry_run": True, "gateway_started": True, "needs_gateway_restart": False}
+                await asyncio.wait_for(called.wait(), timeout=5)
+            assert len(tasks) == 1 and api.get("state").json()["runtime"]["gateway_loop_active"]
+        finally:
+            unload[0]()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert not api.get("state").json()["runtime"]["gateway_loop_active"]
+
+    asyncio.run(exercise())
+
+
 def test_dashboard_endpoints_are_shared_and_atomic(api, home, monkeypatch):
     assert not api.get("state").json()["setup"]["initialized"]
     assert api.post("control", json={"action": "tick"}).status_code == 409

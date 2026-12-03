@@ -12,6 +12,7 @@ from .engine import Engine
 from .store import Store
 
 BRIDGE = "proactive_agent_gateway_lifecycle"
+STARTED_GATEWAY = "proactive_agent_started_gateway"
 
 
 @contextmanager
@@ -47,6 +48,26 @@ def request_tick(store):
         (store.data_dir / "tick.request").touch()
         return True
     return False
+
+
+def start_if_online(store):
+    """Called by the synchronous REST handler after setup has committed."""
+    if gateway_active(store):
+        return True
+    hook = sys.modules.get(STARTED_GATEWAY)
+    if hook is None or not hook.loop.is_running():
+        return False
+
+    async def start():
+        lifecycle = sys.modules.get(BRIDGE)
+        if lifecycle is None:
+            return False
+        lifecycle.start()
+        return True
+
+    # The handler runs in FastAPI's thread pool. Wait only for task creation,
+    # never for RSS, model calls, or the rest of the heartbeat.
+    return asyncio.run_coroutine_threadsafe(start(), hook.loop).result(timeout=5)
 
 
 class Lifecycle:
@@ -117,6 +138,6 @@ def register(ctx):
         sys.modules[BRIDGE] = lifecycle.bridge
         ctx.on_unload(lifecycle.close)
         # A reload after gateway:startup can reattach to the same live event loop.
-        hook = sys.modules.get("proactive_agent_started_gateway")
+        hook = sys.modules.get(STARTED_GATEWAY)
         if hook is not None and hook.loop.is_running():
             hook.loop.call_soon_threadsafe(lifecycle.start)
