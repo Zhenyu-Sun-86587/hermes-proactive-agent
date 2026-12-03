@@ -11,7 +11,6 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from hermes_cli.chat_launch import hermes_command
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from typing_extensions import TypedDict
 
@@ -229,7 +228,7 @@ def scheduler(body: SchedulerAction):
                 if gateway_loop.request_wake(store):
                     result = {"queued": True}
                 else:
-                    cmd = hermes_command(["-p", setup.WORKER, "proactive", "wake-now"])
+                    cmd = setup.hermes_argv(["-p", setup.WORKER, "proactive", "wake-now"])
                     proc = subprocess.run(cmd, capture_output=True, text=True)
                     if proc.returncode:
                         raise HTTPException(409, "调试触发失败，请查看最近运行与事件")
@@ -237,7 +236,7 @@ def scheduler(body: SchedulerAction):
             elif gateway_loop.request_tick(store):
                 result = {"queued": True}
             else:
-                cmd = hermes_command(["-p", setup.WORKER, "proactive", "tick"])
+                cmd = setup.hermes_argv(["-p", setup.WORKER, "proactive", "tick"])
                 proc = subprocess.run(cmd, capture_output=True, text=True)
                 if proc.returncode:
                     raise HTTPException(409, "单步心跳失败，请查看最近运行与事件")

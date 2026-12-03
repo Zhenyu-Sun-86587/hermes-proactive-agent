@@ -10,10 +10,10 @@ import time
 from contextlib import suppress
 from dataclasses import asdict
 
-from hermes_cli.chat_launch import hermes_command
-
 from . import control, hooks, ownership, rss, tracks, setup
 from .engine import Engine, Run
+
+hermes_command = setup.hermes_argv
 
 
 def direct_send(ctx, store, engine, run_id, text, *, report_through=None):

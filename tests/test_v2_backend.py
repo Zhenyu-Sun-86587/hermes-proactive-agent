@@ -203,6 +203,58 @@ def test_default_budget_and_force_wake(home, api, monkeypatch):
     asyncio.run(exercise_gateway_wake())
 
 
+def test_hermes_argv_docker_fallback_and_gateway_error_survival(home, tmp_path, monkeypatch):
+    import hermes_cli.chat_launch as chat_launch
+    missing = str(tmp_path / "missing" / ".hermes" / "bin" / "hermes")
+    shim = tmp_path / "hermes"
+    shim.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(chat_launch, "hermes_command", lambda args=(): [missing, *args])
+    monkeypatch.setattr(setup.shutil, "which", lambda name: str(shim) if name == "hermes" else None)
+    assert setup.hermes_argv(["--version"]) == [str(shim), "--version"]
+
+    monkeypatch.setattr(setup.shutil, "which", lambda name: None)
+    assert setup.hermes_argv(["-p", "proactive"])[-2:] == ["-p", "proactive"]
+
+    provision(home, "--yes")
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        recovered = asyncio.Event()
+        attempts = 0
+
+        def flaky_heartbeat(ctx_, store_, stopping_, *, force=False):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient docker failure")
+            loop.call_soon_threadsafe(recovered.set)
+
+        monkeypatch.setattr(runner, "heartbeat", flaky_heartbeat)
+        tasks, callbacks = [], []
+        gateway_loop.register(SimpleNamespace(
+            spawn_task=lambda coro, **kw: tasks.append(loop.create_task(coro, **kw)) or tasks[-1],
+            on_unload=callbacks.append,
+        ))
+        try:
+            sys.modules[gateway_loop.BRIDGE].start()
+            directory = home / "plugin-data/proactive-agent"
+            for _ in range(50):
+                with Store(directory) as store:
+                    if store.db.execute("SELECT 1 FROM events WHERE kind='heartbeat.error'").fetchone():
+                        break
+                await asyncio.sleep(0.05)
+            with Store(directory) as store:
+                assert gateway_loop.gateway_active(store)
+                assert gateway_loop.request_wake(store)
+            await asyncio.wait_for(recovered.wait(), timeout=5)
+            assert attempts >= 2
+        finally:
+            callbacks[0]()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
 def test_pressure_history_and_forecast(tmp_path):
     with Store(tmp_path) as store:
         engine = Engine(store, Policy(refractory_seconds=120), now=0)

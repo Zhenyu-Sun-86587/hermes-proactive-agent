@@ -3,6 +3,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -37,6 +39,18 @@ def profile():
     home = get_hermes_home().resolve()
     root = root_home().resolve()
     return "default" if home == root else home.name if home.parent == root / "profiles" else None
+
+
+def hermes_argv(args):
+    """Resolve a runnable Hermes CLI argv; Docker images omit .hermes/bin/hermes."""
+    from hermes_cli.chat_launch import hermes_command
+    command = hermes_command(args)
+    if command and Path(command[0]).is_file():
+        return command
+    for candidate in (shutil.which("hermes"), str(Path(sys.executable).with_name("hermes"))):
+        if candidate and Path(candidate).is_file():
+            return [candidate, *args]
+    return [sys.executable, "-m", "hermes_cli.main", *args]
 
 
 def channel_types(root):

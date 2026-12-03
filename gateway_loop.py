@@ -123,6 +123,11 @@ class Lifecycle:
                     return
             await asyncio.sleep(1)
 
+    def _record_error(self, directory, exc):
+        with Store(directory) as store:
+            store.log("heartbeat.error", {"error": f"{type(exc).__name__}: {exc}"})
+            return time() + store.get("tick_seconds", 60)
+
     async def serve(self, directory):
         tick_request = directory / "tick.request"
         wake_request = directory / "wake.request"
@@ -142,6 +147,8 @@ class Lifecycle:
                 self.stopping.set()
                 await step  # Keep the lease until the subprocess and SQLite writer exit.
                 raise
+            except Exception as exc:
+                next_tick = await asyncio.to_thread(self._record_error, directory, exc)
             recovering = False
             due = loop.time() + max(0, next_tick - time())
             while loop.time() < due and not tick_request.exists() and not wake_request.exists():
