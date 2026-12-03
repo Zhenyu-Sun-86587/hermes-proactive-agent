@@ -1,3 +1,4 @@
+import math
 from dataclasses import replace
 
 import pytest
@@ -81,7 +82,7 @@ def test_shared_feed_does_not_resonate_with_an_item_evicted_in_the_same_pulse(en
     assert e.store.item(weak)["phasic"] == 0
     assert e.store.item(urgent)["attention"] == "active"
     assert e.store.item(urgent)["phasic"] == 20
-    assert len(e.snapshot(3)["pressure"]) == 7  # Five active items plus two motives.
+    assert len(e.snapshot(3)["pressure"]) == 9  # Five active items plus four motives.
 
 
 def test_rss_baseline_and_pulse_and_high_signal_merge(engine):
@@ -336,3 +337,83 @@ def test_scheduler_recovers_already_issued_labels_without_penalizing_work(engine
     assert engine.store.get(key) is None
     assert engine.snapshot(2)["pressure"]["care"]["total"] == 0
     assert engine.snapshot(2)["pressure"]["care"]["backoff"] == 1
+
+
+@pytest.mark.parametrize("material", ["blank", "item", "idea", "knowledge.md", "interests.md"])
+def test_idle_motive_curves(engine, material):
+    store = engine.store
+    if material == "item":
+        store.create_item("open", now=0)
+    elif material == "idea":
+        store.add_idea("lead", now=0)
+    elif material == "blank":
+        (store.data_dir / "knowledge.md").write_text("  \n")
+        closed = store.create_item("closed", now=0)
+        store.control("complete", closed, now=0)
+    else:
+        (store.data_dir / material).write_text("prior findings")
+    engine._advance(1800)
+    assert engine.snapshot(1800)["pressure"]["reflection"]["tonic"] == 0
+    engine._advance(DAY)
+    p = engine.snapshot(DAY)["pressure"]
+    assert p["reflection"]["tonic"] == pytest.approx(
+        0 if material == "blank" else 60 * (1 - math.exp(-23.5 / 28)))
+    assert p["curiosity"]["tonic"] == pytest.approx(65 * (1 - math.exp(-23.75 / 24)))
+    assert p["anticipation"]["tonic"] == 0
+    assert p["care"]["tonic"] == 16
+
+
+@pytest.mark.parametrize("urgent", [True, False])
+def test_anticipation_window_across_time_jumps(engine, urgent):
+    if urgent:
+        item = engine.store.create_item("urgent", is_user_responsibility=True, now=0)
+        full(engine, item)
+    chat = DAY
+    engine.chat("plans", chat)
+    engine._advance(chat + 900)
+    assert engine.snapshot()["pressure"]["anticipation"]["tonic"] == 0
+    engine._advance(chat + 2 * DAY)
+    expected = 72 * (1 - math.exp(-(0.65 if urgent else 1) * 23.75 / 12))
+    assert engine.snapshot()["pressure"]["anticipation"]["tonic"] == pytest.approx(expected)
+    engine._advance(chat + 3 * DAY)
+    assert engine.snapshot()["pressure"]["anticipation"]["tonic"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("mode,paused", [("pressure", False), ("heartbeat", False), ("pressure", True)])
+def test_material_and_chat_pulses(engine, mode, paused):
+    store = engine.store
+    e = Engine(store, replace(engine.policy, mode=mode), now=0)
+    item = store.create_item("plan", keywords=["release"], now=0)
+    if paused:
+        store.control("pause", now=0)
+    e.db.execute("UPDATE motives SET waiting=1,backoff=0.5 WHERE name IN ('anticipation','reflection')")
+    store.add_idea("idea", now=0)
+    store.add_idea("idea", now=0)
+    store.append_note(item, "note", now=0)
+    e.chat("release", 0)
+    e.chat("unmatched", 0)
+    e.chat(" ", 0)
+    enabled = mode == "pressure" and not paused
+    for name, amount in [("anticipation", 7), ("reflection", 8)]:
+        row = e.db.execute("SELECT phasic,waiting FROM motives WHERE name=?", (name,)).fetchone()
+        assert tuple(row) == ((amount, 0) if enabled else (0, 1))
+    assert store.item(item)["phasic"] == (12 if enabled else 0)
+
+
+def test_legacy_motives_migrate_once(tmp_path):
+    with Store(tmp_path) as store:
+        Engine(store, now=1)
+        store.db.execute("DELETE FROM motives WHERE name IN ('reflection','anticipation')")
+        store.db.execute("UPDATE motives SET tonic=37 WHERE name='care'")
+    with Store(tmp_path) as store:
+        e = Engine(store, now=99)
+        assert e.member_labels() == {"curiosity": "好奇探索", "reflection": "内省联结",
+                                     "anticipation": "前瞻协助", "care": "自然交流"}
+        p = e.snapshot()["pressure"]
+        assert p.keys() == e.member_labels().keys()
+        assert p["care"]["tonic"] == 37
+        assert p["reflection"]["total"] == p["anticipation"]["total"] == 0
+        assert store.get("origin") == 1
+        before = store.db.total_changes
+        Engine(store, now=100)
+        assert store.db.total_changes == before

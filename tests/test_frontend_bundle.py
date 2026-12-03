@@ -36,6 +36,9 @@ STATE = {
     },
     "pressure": {
         "curiosity": {"label": "好奇探索", "kind": "motive", "tonic": 15, "phasic": 5, "total": 20, "backoff": 0.5},
+        "reflection": {"label": "内省联结", "kind": "motive", "tonic": 0, "phasic": 0, "total": 0, "backoff": 1},
+        "anticipation": {"label": "前瞻协助", "kind": "motive", "tonic": 0, "phasic": 0, "total": 0, "backoff": 1},
+        "care": {"label": "自然交流", "kind": "motive", "tonic": 0, "phasic": 0, "total": 0, "backoff": 1},
         "1": {"label": "跟进发布", "kind": "responsibility", "tonic": 70, "phasic": 30, "total": 100, "backoff": 1},
     },
     "active_limit": 5, "active": [
@@ -284,6 +287,11 @@ async function main() {
   includes('Gateway 心跳活跃');
   includes('12,400 / 500,000');
   includes('run-41');
+  assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('好奇探索') && content(n).includes('向外 · 看世界与 RSS')));
+  assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('内省联结') && content(n).includes('向内 · 跨笔记与灵感碰撞')));
+  assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('前瞻协助') && content(n).includes('对事 · 结合对话提前避坑备料')));
+  assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('自然交流') && content(n).includes('对人 · 久无互动温和连结')));
+
   if (mode === 'desktop') assert.match(nodes('main')[0].props.className, /h-full overflow-y-auto/);
   assert.equal(nodes('circle').length, 1);
   const paths = nodes('path');

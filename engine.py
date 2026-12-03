@@ -18,7 +18,7 @@ DAY = 24 * HOUR
 LEASE = 30 * 60
 HALF_LIFE = 3 * HOUR
 LABELS = {"satisfied", "momentum", "no_progress", "blocked"}
-MOTIVES = ("curiosity", "care")
+MOTIVES = ("curiosity", "reflection", "anticipation", "care")
 
 
 @dataclass(frozen=True)
@@ -121,7 +121,14 @@ class Engine:
         self.db = store.db
         self.policy = policy
         now = timestamp(now)
-        self.db.executescript(_SCHEMA)
+        store.scheduler_mode = policy.mode
+        if not store.has_tables("motives", "feeds", "feed_entries", "timers", "runs", "deliveries",
+                                "run_sessions", "pressure_history", "api_attempts"):
+            self.db.executescript(_SCHEMA)
+        motives = {row[0] for row in self.db.execute("SELECT name FROM motives")}
+        feeds = {row[0] for row in self.db.execute("SELECT name FROM feeds")}
+        if store.get("origin") is not None and motives.issuperset(MOTIVES) and feeds.issuperset(SOURCES):
+            return
         with store.transaction():
             self.db.executemany("INSERT OR IGNORE INTO motives(name) VALUES(?)", [(n,) for n in MOTIVES])
             self.db.executemany("INSERT OR IGNORE INTO feeds(name) VALUES(?)", [(n,) for n in SOURCES])
@@ -177,7 +184,8 @@ class Engine:
         }
 
     def member_labels(self):
-        return {"curiosity": "好奇探索", "care": "交流关怀",
+        return {"curiosity": "好奇探索", "reflection": "内省联结",
+                "anticipation": "前瞻协助", "care": "自然交流",
                 **{str(r["id"]): r["title"] for r in self.db.execute("SELECT id,title FROM items")}}
 
     def record_pressure(self, now, *, wake=False, force=False):
@@ -279,25 +287,49 @@ class Engine:
                 tonic = 65 + (r["tonic"] - 65) * math.exp(-k * exploratory * dt / (20 * HOUR))
             self.db.execute("UPDATE items SET tonic=? WHERE id=?", (tonic, r["id"]))
 
-        last_chat = self.store.get("last_chat", self.store.get("origin"))
+        chat_at = self.store.get("last_chat")
+        last_chat = self.store.get("origin") if chat_at is None else chat_at
         for r in self.db.execute("SELECT * FROM motives WHERE waiting=0").fetchall():
             k = pace * r["backoff"]
             if r["name"] == "care":
                 idle = max(0, now - max(start, last_chat + 8 * HOUR))
                 tonic = min(100.0, r["tonic"] + k * idle / HOUR)
+            elif r["name"] == "reflection":
+                dt = max(0, now - max(start, last_chat + 30 * 60))
+                if not dt or not self._has_reflection_material():
+                    continue
+                tonic = 60 + (r["tonic"] - 60) * math.exp(-k * exploratory * dt / (28 * HOUR))
+            elif r["name"] == "anticipation":
+                if chat_at is None:
+                    continue
+                dt = max(0, min(now, chat_at + DAY) - max(start, chat_at + 15 * 60))
+                rate = k * (0.65 if urgent else 1.0)
+                tonic = 72 + (r["tonic"] - 72) * math.exp(-rate * dt / (12 * HOUR))
             else:
                 undisturbed = max(0, now - max(start, last_chat + 15 * 60))
                 tonic = 65 + (r["tonic"] - 65) * math.exp(-k * exploratory * undisturbed / (24 * HOUR))
             self.db.execute("UPDATE motives SET tonic=? WHERE name=?", (tonic, r["name"]))
 
+    def _has_reflection_material(self):
+        if self.db.execute("SELECT EXISTS(SELECT 1 FROM items WHERE goal='open') "
+                           "OR EXISTS(SELECT 1 FROM ideas)").fetchone()[0]:
+            return True
+        for name in ("knowledge.md", "interests.md"):
+            path = self.store.data_dir / name
+            if path.is_file() and path.read_text(encoding="utf-8").strip():
+                return True
+        return False
+
     def _pulse(self, text, source, amount, now, *, paused=False):
         matched = []
+        has_open_match = False
         folded = text.casefold()
         for r in self.db.execute("SELECT * FROM items WHERE goal='open' "
                                  "ORDER BY is_user_responsibility DESC,id").fetchall():
             keywords = json.loads(r["keywords"]) + json.loads(r["tags"])
             if source not in json.loads(r["rss_sources"]) and not any(k in folded for k in keywords if k):
                 continue
+            has_open_match = True
             if source is None and r["is_user_responsibility"]:
                 self.store.log("responsibility_mentioned", {"id": r["id"]}, now)
             if paused or r["attention"] == "paused":
@@ -313,6 +345,9 @@ class Engine:
         pulse = amount * (1.25 if len(matched) > 1 else 1)
         for item_id in matched:
             self.db.execute("UPDATE items SET phasic=min(100,phasic+?*backoff) WHERE id=? AND attention='active'", (pulse, item_id))
+        if source is None and text.strip():
+            self.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 "
+                            "WHERE name='anticipation'", (4 if has_open_match else 10,))
         if source and not matched:
             self.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 WHERE name='curiosity'", (amount,))
 

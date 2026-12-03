@@ -217,6 +217,13 @@
       result.data ? h(Chart, { history: result.data, hours, now }) : !result.error && empty('正在读取压力采样…'));
   }
 
+  const motiveHints = {
+    curiosity: '向外 · 看世界与 RSS',
+    reflection: '向内 · 跨笔记与灵感碰撞',
+    anticipation: '对事 · 结合对话提前避坑备料',
+    care: '对人 · 久无互动温和连结',
+  };
+
   function Pressure({ data, request, revision }) {
     const [hours, setHours] = useState(48);
     const ranges = area('pa-segments', ...[12, 24, 48, 168].map(n =>
@@ -227,6 +234,7 @@
       section('实时蓄水池', muted('Tonic + Phasic'), ...members.map(([key, m]) =>
         h('div', { className: 'pa-pool', key },
           area('pa-heading', h('strong', null, m.label), m.kind === 'responsibility' && badge('用户责任', 'warn'), h('b', null, count(m.total))),
+          motiveHints[key] && muted(motiveHints[key]),
           area('pa-bar', h('i', { style: { width: clamp(m.tonic) + '%' } }),
             h('i', { style: { width: Math.min(100 - clamp(m.tonic), clamp(m.phasic)) + '%' } })),
           muted('Tonic ' + count(m.tonic) + ' · Phasic ' + count(m.phasic) + ' · 退避 ×' + Number(m.backoff.toFixed(3))))),

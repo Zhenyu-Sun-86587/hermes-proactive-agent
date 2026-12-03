@@ -505,3 +505,25 @@ def test_gateway_bridge_restart_and_unload(home, monkeypatch):
             assert not gateway_loop.gateway_active(store)
             assert store.db.execute("SELECT ended FROM runs WHERE id=?", (abandoned.id,)).fetchone()[0]
     asyncio.run(exercise())
+
+
+def test_dashboard_reads_during_worker_write(api, home):
+    with Store(home / "plugin-data" / setup.PLUGIN) as writer:
+        Engine(writer, now=0)
+        item = writer.create_item("test note", now=0)
+        with writer.transaction():
+            writer.set("paused", True)
+            writer.append_note(item, "uncommitted", now=0)
+            assert api.get("state").raise_for_status().json()["runtime"]["paused"] is False
+            assert api.get("pressure-history").raise_for_status().json()["series"] == []
+            note = api.get(f"items/{item}/note").raise_for_status().json()["note"]
+            assert "test note" in note and "uncommitted" not in note
+        assert api.get("state").json()["runtime"]["paused"] is True
+
+
+def test_foreground_motive_guidance():
+    for name, cues in {"curiosity": ("RSS", "verify"), "reflection": ("note(id)", "ideas()", "assumptions"),
+                       "anticipation": ("conversation", "default memory", "read-only"),
+                       "care": ("quiet period", "check-in", "finish quietly")}.items():
+        guidance = tracks.FOREGROUND.split(f"For a{'n' if name == 'anticipation' else ''} {name} target", 1)[1]
+        assert all(cue in guidance.split("For a", 1)[0] for cue in cues)

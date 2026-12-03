@@ -90,7 +90,7 @@ def state(store, engine, now=None):
     from .gateway_loop import gateway_active
     from .tracks import read_digest
     now = time() if now is None else now
-    with store.transaction():
+    with store.transaction(read_only=True):
         board = store.status()
         snap = engine.snapshot(now)
         timers = snap["timers"]

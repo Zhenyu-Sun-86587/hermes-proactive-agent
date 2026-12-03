@@ -94,11 +94,25 @@ class Store:
     def __init__(self, data_dir: Path):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.data_dir / "data.db", isolation_level=None)
+        self.db = sqlite3.connect(self.data_dir / "data.db", timeout=30.0, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=30000")
+        if self.db.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.executescript(_SCHEMA)
+        if not self.has_tables("state", "items", "events", "ideas"):
+            self.db.executescript(_SCHEMA)
+        self.scheduler_mode = None
+
+    def has_tables(self, *names):
+        rows = self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        return set(names).issubset(row[0] for row in rows)
+
+    def _pulse_reflection(self):
+        mode = self.get("policy", {}).get("mode", self.scheduler_mode)
+        if mode != "heartbeat" and not self.get("paused") and self.has_tables("motives"):
+            self.db.execute("UPDATE motives SET phasic=min(100,phasic+8*backoff),waiting=0 "
+                            "WHERE name='reflection'")
 
     def __enter__(self):
         return self
@@ -110,12 +124,12 @@ class Store:
         self.db.close()
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, read_only=False):
         if self.db.in_transaction:
             yield self.db
             return
         with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
             yield self.db
 
     def get(self, key, default=None):
@@ -284,6 +298,7 @@ class Store:
                 raise ValueError(f"item {item_id} is paused")
             self.db.execute("UPDATE items SET note=note||?,updated_at=? WHERE id=?",
                             ("\n" + text + "\n", now, item_id))
+            self._pulse_reflection()
             self.log("note_appended", {"id": item_id, "characters": len(text), "excerpt": text[:180]}, now)
 
     def replace_note(self, item_id, before, after, *, now=None):
@@ -352,6 +367,7 @@ class Store:
             """, (IDEA_LIMIT - 1,))
             cursor = self.db.execute("INSERT INTO ideas(text,tags,created_at) VALUES (?,?,?)",
                                      (text, _labels(tags), now))
+            self._pulse_reflection()
             self.log("idea_added", {"id": cursor.lastrowid, "text": text}, now)
             return cursor.lastrowid
 

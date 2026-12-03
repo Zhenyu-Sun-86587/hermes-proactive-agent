@@ -31,8 +31,14 @@ Start with the supplied targets, responsibilities and recalled ideas. For a rele
 the matching feed and request a small set of web results. As soon as evidence supports a finding,
 append it and record exclusions before further lookups. Finish when the requested work is covered.
 When the supplied observations already establish a finding, append it directly.
-For a care target, use the recent conversation and known findings to decide whether a brief
-check-in would help. Send it directly if warranted, or finish quietly.
+For a curiosity target, explore the outside world through RSS and interests and verify new leads.
+For a reflection target, start inward with note(id), ideas() and the digests. Cross-link findings,
+test old assumptions and consolidate or promote leads. Avoid unfocused external searches.
+For an anticipation target, use available recent conversation and default memory to prepare for
+the user's current work. Research pitfalls or comparisons, write drafts in notes, or message the
+user directly. Keep external research read-only and never take external write actions.
+For a care target after a long quiet period, consider a warm, brief check-in or a fun discovery
+to share. Send it directly if warranted, or finish quietly.
 On resuming an item, check its recent note records. If the evidence already covers the task,
 call finish with your assessment. A user responsibility stays open after this handoff.
 Call proactive_work with the action and indicated fields:
@@ -318,6 +324,7 @@ def foreground_prompt(ctx, store, engine, run, home):
             "default_memory": default_memory(store, home),
             "recalled": [_clip(i["text"], 240) for i in store.recall_ideas(time.time())],
             "interests": _clip(read_digest(store, "interests"), 800),
+            "knowledge": _clip(read_digest(store, "knowledge"), 800),
         }
     return FOREGROUND + "\n\nContext records:\n" + _context_json(ctx, context)
 
