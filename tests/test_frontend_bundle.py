@@ -1,0 +1,332 @@
+"""Exercise the two published, build-free bundles through their public host entry points."""
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parents[1]
+DASHBOARD = PLUGIN / "dashboard"
+DESKTOP = PLUGIN / "desktop" / "plugin.js"
+WEB = DASHBOARD / "dist" / "index.js"
+NODE = os.environ.get("NODE_BINARY") or shutil.which("node")
+STATE = {
+    "setup": {
+        "initialized": True, "worker_profile": "proactive", "sync_default_memory": True,
+        "sync_default_conversation": False, "share_knowledge_to_default": True,
+    },
+    "runtime": {
+        "now": 1800000000, "paused": False, "gateway_loop_active": True, "quiet_active": False,
+        "running_run_id": "run-41", "generation": 3, "mode": "pressure",
+    },
+    "schedule": {
+        "tick_seconds": 60, "estimated_next_run_at": 1800003661, "estimated_next_reason": "refractory_cooldown",
+        "next_heartbeat_at": 1800000030, "refractory_until": 1800000999, "next_timer_at": None, "next_report_at": 1800010000,
+    },
+    "budget": {
+        "spent": 12400, "cycle_tokens": 100000, "run_tokens": 35000, "reserve_tokens": 8000,
+        "reserved_for_housekeeping": 8000, "pacing": 1,
+    },
+    "policy": {
+        "timezone": "Asia/Shanghai", "quiet_start": 22, "quiet_end": 8, "max_messages": 3, "mode": "pressure",
+        "refractory_seconds": 7200, "cycle_tokens": 100000, "run_tokens": 35000, "reserve_tokens": 8000,
+    },
+    "pressure": {
+        "curiosity": {"label": "好奇探索", "kind": "motive", "tonic": 15, "phasic": 5, "total": 20, "backoff": 0.5},
+        "1": {"label": "跟进发布", "kind": "responsibility", "tonic": 70, "phasic": 30, "total": 100, "backoff": 1},
+    },
+    "active_limit": 5, "active": [
+        {"id": 1, "title": "跟进发布", "attention": "active", "is_user_responsibility": True, "deadline": None}
+    ],
+    "waiting": [], "responsibilities": [], "idea_limit": 25,
+    "ideas": [{"id": 2, "text": "研究发布记录", "tags": ["版本"], "created_at": 1799000000, "last_recalled": None, "cooldown_until": None}],
+    "sources": {"hermes-releases": {"enabled": True, "high": True, "last_poll": None, "pending": False}},
+    "delivery": {
+        "channel_source": "default", "delivery_target": "telegram:123", "dry_run": True,
+        "can_send": True, "sent_last_24h": 1, "max_messages": 3, "available_targets": ["telegram:123", "test:456"],
+    },
+    "timers": [{"id": 1, "at_time": 1800004000, "purpose": "复查项目", "item_id": 1}],
+    "digests": {"interests": "兴趣样本", "knowledge": "知识样本"},
+    "recent_runs": [{
+        "id": "run-40", "started": 1799995000, "ended": 1799995100, "track": "foreground",
+        "spent": 42, "reserved": 20, "token_limit": 100, "targets": ["1"],
+    }],
+    "recent_events": [{"id": 1, "at": 1799995100, "kind": "run.finished", "detail": {"spent": 42}}],
+}
+
+HOST_SMOKE = r"""const { readFileSync } = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const { mode, file, state } = JSON.parse(readFileSync(0, 'utf8'));
+const source = readFileSync(file, 'utf8');
+const calls = [];
+let offline = true;
+const history = {
+  labels: { curiosity: '好奇探索', '1': '跟进发布' },
+  series: [
+    { at: state.runtime.now - 7200, wake: false, max_pressure: 30, members: { curiosity: { total: 30 } } },
+    { at: state.runtime.now - 3600, wake: true, max_pressure: 100, members: { '1': { total: 100 } } },
+    { at: state.runtime.now, wake: false, max_pressure: 40, members: { curiosity: { total: 40 } } }
+  ]
+};
+async function rest(path, options = {}) {
+  const method = options.method || 'GET';
+  calls.push({ path, method, body: options.body });
+  if (path === '/state') {
+    if (offline) throw Error('backend unavailable');
+    return state;
+  }
+  if (path.startsWith('/pressure-history?hours=')) return path.endsWith('=12') ? { labels: {}, series: [] } : history;
+  if (path === '/items/1/note') return { id: 1, note: '- [finding] 已复核\n- [blocker] 等待数据' };
+  assert.notEqual(method, 'GET', path);
+  return { ok: true };
+}
+
+// A tiny host renderer that preserves hooks by component path/key and runs effect cleanup.
+const instances = new Map();
+let frame, cursor, effects, visited, tree, root, dirty;
+const h = (type, props, ...children) => ({ type, props: { ...props, children } });
+function slot(initialize) {
+  const index = cursor++;
+  if (!(index in frame)) frame[index] = initialize();
+  return frame[index];
+}
+const same = (a, b) => a && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+function useState(initial) {
+  const cell = slot(() => ({ value: typeof initial === 'function' ? initial() : initial }));
+  return [cell.value, next => {
+    cell.value = typeof next === 'function' ? next(cell.value) : next;
+    dirty = true;
+  }];
+}
+function useMemo(fn, deps) {
+  const cell = slot(() => ({}));
+  if (!same(cell.deps, deps)) Object.assign(cell, { value: fn(), deps });
+  return cell.value;
+}
+function useEffect(fn, deps) {
+  const cell = slot(() => ({}));
+  if (!same(cell.deps, deps)) {
+    cell.deps = deps;
+    effects.push(() => { cell.dispose?.(); cell.dispose = fn(); });
+  }
+}
+const hooks = { useState, useMemo, useEffect, useRef: x => slot(() => ({ current: x })), useCallback: (fn, deps) => useMemo(() => fn, deps) };
+function render(node, path) {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node !== 'object') return String(node);
+  const { type, props } = node;
+  path += '/' + (type.name || type) + '/' + (props.key ?? '');
+  if (typeof type === 'function') {
+    visited.add(path);
+    if (!instances.has(path)) instances.set(path, []);
+    frame = instances.get(path);
+    cursor = 0;
+    return render(type(props), path);
+  }
+  return { type, props, children: props.children.flat().map((child, i) => render(child, path + '/' + i)) };
+}
+async function update() {
+  do {
+    dirty = false;
+    effects = [];
+    visited = new Set();
+    tree = render(root(), '');
+    for (const [key, cells] of instances) if (!visited.has(key)) {
+      for (const cell of cells) cell.dispose?.();
+      instances.delete(key);
+    }
+    for (const effect of effects) effect();
+    await new Promise(resolve => setImmediate(resolve));
+  } while (dirty);
+}
+function* walk(node) {
+  if (typeof node === 'string') return;
+  yield node;
+  for (const child of node.children) yield* walk(child);
+}
+const nodes = type => [...walk(tree)].filter(n => n.type === type);
+const content = node => typeof node === 'string' ? node : node.children.map(content).join('');
+const includes = label => assert.ok(content(tree).includes(label), label);
+const byButton = label => {
+  const btn = nodes('button').find(n => content(n) === label);
+  assert.ok(btn, label);
+  return btn;
+};
+async function click(label) { await byButton(label).props.onClick(); await update(); }
+async function fillForm(label, values) {
+  const form = nodes('form').find(n => [...walk(n)].includes(byButton(label)));
+  await form.props.onSubmit({ preventDefault() {}, currentTarget: { values, reset() {} } });
+  await update();
+}
+function sent(path, method, body) {
+  assert.ok(calls.some(c => c.path === path && c.method === method && JSON.stringify(c.body) === JSON.stringify(body)),
+    JSON.stringify({ path, method, body }));
+}
+async function main() {
+  const globals = {
+    setInterval: () => 1, clearInterval() {},
+    FormData: class { constructor(form) { this.fields = new Map(Object.entries(form.values)); }
+      get(k) { return this.fields.get(k) ?? ''; } has(k) { return this.fields.has(k); } },
+    window: {}
+  };
+  const ctx = vm.createContext(globals);
+  if (mode === 'dashboard') {
+    globals.window.__HERMES_PLUGIN_SDK__ = {
+      React: { createElement: h }, hooks, components: {},
+      fetchJSON(url, opt) {
+        const prefix = '/api/plugins/proactive-agent';
+        assert.ok(url.startsWith(prefix + '/'));
+        if (opt.body !== undefined) assert.equal(opt.headers['Content-Type'], 'application/json');
+        return rest(url.slice(prefix.length), { ...opt, body: opt.body && JSON.parse(opt.body) });
+      }
+    };
+    globals.window.__HERMES_PLUGINS__ = { register(id, component) {
+      assert.equal(id, 'proactive-agent');
+      root = () => h(component);
+    } };
+    vm.runInContext(source, ctx);
+  } else {
+    const imports = {
+      '@hermes/plugin-sdk': { ROUTES_AREA: 'routes', SIDEBAR_NAV_AREA: 'sidebar.nav', host: { state: { profile: { get: () => 'default' }, connectionId: { get: () => 'local' } } },
+        useValue: v => v.get(), useGatewayActivationEpoch: () => 1, gatewayActivationEpoch: () => 1 },
+      react: { createElement: h, ...hooks },
+      'react/jsx-runtime': { jsx: (type, props, key) => h(type, { ...props, key }) }
+    };
+    const mod = new vm.SourceTextModule(source, { context: ctx });
+    await mod.link(name => {
+      assert.ok(imports[name], name);
+      return new vm.SyntheticModule(Object.keys(imports[name]), function() {
+        for (const [key, value] of Object.entries(imports[name])) this.setExport(key, value);
+      }, { context: ctx });
+    });
+    await mod.evaluate();
+    const plugin = mod.namespace.default;
+    assert.equal(plugin.id, 'proactive-agent');
+    assert.equal(plugin.name, 'Proactive Agent');
+    const contributions = {};
+    plugin.register({ rest, register(c) { contributions[c.area] = c; } });
+    assert.equal(contributions['sidebar.nav'].data.path, '/proactive');
+    assert.ok(contributions['sidebar.nav'].data.codicon);
+    assert.equal(contributions.routes.data.path, '/proactive');
+    root = contributions.routes.render;
+  }
+
+  await update();
+  includes('backend unavailable');
+  offline = false;
+  await click('重试');
+  includes('Gateway 心跳活跃');
+  includes('12,400 / 100,000');
+  includes('run-41');
+  includes('研究发布记录');
+  if (mode === 'desktop') assert.match(nodes('main')[0].props.className, /h-full overflow-y-auto/);
+  assert.equal(nodes('circle').length, 1);
+  const paths = nodes('path');
+  assert.equal(paths.length, 2);
+  assert.ok(paths.some(p => p.props.d.split('M').length === 3)); // No line across an absent member.
+  assert.ok(nodes('line').some(n => n.props.strokeDasharray));
+  nodes('svg')[0].props.onKeyDown({ key: 'End', preventDefault() {} });
+  await update();
+  includes('好奇探索 40');
+  for (const range of ['12h', '24h', '7d', '48h']) {
+    await click(range);
+    if (range === '12h') includes('此时段尚无压力采样');
+    sent('/pressure-history?hours=' + (range === '7d' ? 168 : parseInt(range)), 'GET');
+  }
+  await click('立即评估');
+  sent('/control', 'POST', { action: 'tick' });
+  await fillForm('新增灵感', { text: ' 新想法 ', tags: '技术,技术，发布' });
+  sent('/ideas', 'POST', { text: '新想法', tags: ['技术', '发布'] });
+  await click('编辑');
+  await fillForm('保存编辑', { text: '新正文', tags: 'A,B' });
+  sent('/ideas/2', 'PATCH', { text: '新正文', tags: ['A', 'B'] });
+  for (const responsibility of [false, true]) {
+    await click(responsibility ? '晋升用户责任' : '晋升探索');
+    sent('/ideas/2/promote', 'POST', { is_user_responsibility: responsibility, keywords: [], rss_sources: [] });
+  }
+  await click('删除');
+  sent('/ideas/2', 'DELETE');
+  await click('事项与笔记');
+  await fillForm('创建事项', { title: '新任务', responsibility: 'on', keywords: '发布', tags: 'T', sources: 'hermes-releases' });
+  sent('/items', 'POST', { title: '新任务', is_user_responsibility: true, deadline: null,
+    keywords: ['发布'], tags: ['T'], rss_sources: ['hermes-releases'] });
+  await click('跟进发布');
+  assert.ok(nodes('div').some(n => n.props.className === 'pa-note-finding'));
+  await click('暂停事项');
+  sent('/items/1/action', 'POST', { action: 'pause_item' });
+  await click('等待休眠 (0)');
+  includes('此分组暂无事项');
+  await click('推送与配置');
+  await click('切换为真实推送');
+  sent('/config', 'PUT', { delivery: { dry_run: false } });
+  const toggle = async (label, checked) => {
+    const row = nodes('label').find(n => content(n) === label);
+    await [...walk(row)].find(n => n.type === 'input').props.onChange({ target: { checked } });
+    await update();
+  };
+  await toggle('读取 default 记忆', false);
+  sent('/config', 'PUT', { sync: { sync_default_memory: false } });
+  await toggle('hermes-releases', false);
+  sent('/config', 'PUT', { sources: { 'hermes-releases': false } });
+  nodes('select').find(n => content(n).includes('test:456')).props.onChange({ target: { value: 'test:456' } });
+  await update();
+  await fillForm('保存目标', {});
+  sent('/config', 'PUT', { delivery: { delivery_target: 'test:456' } });
+  nodes('input').find(n => n.props.name === 'tick_seconds').props.onChange({ target: { value: '90' } });
+  await update();
+  await fillForm('保存策略', {});
+  sent('/config', 'PUT', { tick_seconds: 90 });
+  await click('状态与日志');
+  for (const text of ['兴趣样本', '知识样本', '复查项目', 'run-40', 'run.finished']) includes(text);
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+
+
+class FrontendBundleTests(unittest.TestCase):
+    def test_dashboard_manifest(self):
+        manifest = json.loads((DASHBOARD / "manifest.json").read_text())
+        expected = {
+            "name": "proactive-agent", "label": "Proactive", "icon": "Activity",
+            "tab": {"path": "/proactive", "position": "after:skills"},
+            "entry": "dist/index.js", "css": "dist/style.css", "api": "plugin_api.py",
+        }
+        self.assertEqual({key: manifest[key] for key in expected}, expected)
+        for key in ("entry", "css", "api"):
+            self.assertTrue((DASHBOARD / manifest[key]).is_file(), manifest[key])
+
+    def test_hermes_desktop_admission(self):
+        validator = PLUGIN.parent / "hermes-agent/hermes_cli/plugin_validate_desktop.py"
+        if validator.is_file():
+            rules = runpy.run_path(str(validator))
+        else:
+            try:
+                from hermes_cli import plugin_validate_desktop
+            except ImportError:
+                self.skipTest("Hermes Desktop admission validator unavailable")
+            rules = vars(plugin_validate_desktop)
+        self.assertEqual(rules["desktop_surface_hits"](PLUGIN), [])
+        self.assertEqual(rules["desktop_surface_hits"](PLUGIN, rules["desktop_review_findings"]), [])
+
+    @unittest.skipUnless(NODE, "Node.js required for syntax checks")
+    def test_javascript_syntax(self):
+        subprocess.run([NODE, "--check", str(WEB)], check=True)
+        subprocess.run([NODE, "--input-type=module", "--check"], input=DESKTOP.read_bytes(), check=True)
+
+    @unittest.skipUnless(NODE, "Node.js required for host render tests")
+    def test_render_and_interactions(self):
+        for mode, bundle in (("dashboard", WEB), ("desktop", DESKTOP)):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [NODE, "--no-warnings", "--experimental-vm-modules", "-e", HOST_SMOKE],
+                    input=json.dumps({"mode": mode, "file": str(bundle), "state": STATE}),
+                    text=True, capture_output=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

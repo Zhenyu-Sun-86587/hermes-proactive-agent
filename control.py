@@ -1,9 +1,14 @@
-"""Deterministic Profile A controls shared by slash commands, CLI and tools."""
+"""Deterministic default controls shared by slash commands, CLI and tools."""
 import argparse
 import json
 import shlex
 from dataclasses import asdict
 from datetime import datetime
+from time import time
+
+from . import setup
+from .rss import SOURCES
+from .store import ACTIVE_LIMIT, IDEA_LIMIT
 
 
 def _schema(name, description, properties, required=()):
@@ -13,11 +18,15 @@ def _schema(name, description, properties, required=()):
 
 
 STATUS_SCHEMA = _schema("proactive_status", "查看主动研究压力、预算和未结责任。", {})
-ACTIONS = ("assign", "stop", "pause", "resume", "pause_item", "resume_item", "cancel", "complete")
+ACTIONS = ("assign", "stop", "pause", "resume", "pause_item", "resume_item", "cancel", "complete",
+           "add_idea", "delete_idea", "update_idea", "promote_idea", "source", "budget")
 MANAGE_SCHEMA = _schema(
     "proactive_manage", "仅在当前用户明确要求时交办、暂停或取消事项。闲聊不是委托。",
     {"action": {"type": "string", "enum": list(ACTIONS)},
      "title": {"type": "string"}, "item_id": {"type": "integer"},
+     "idea_id": {"type": "integer"}, "text": {"type": "string"}, "name": {"type": "string"},
+     "enabled": {"type": "boolean"}, "is_user_responsibility": {"type": "boolean"},
+     **{k: {"type": "integer"} for k in ("cycle_tokens", "run_tokens", "reserve_tokens")},
      "deadline": {"type": "string", "description": "ISO 8601 with timezone"},
      **{name: {"type": "array", "items": {"type": "string"}}
         for name in ("keywords", "tags", "rss_sources")}}, ["action"])
@@ -32,10 +41,103 @@ def policy(store):
     return Policy(**store.get("policy", {}))
 
 
+def update_config(store, engine, values):
+    from .engine import Policy
+    with store.transaction():
+        before = store.db.total_changes
+        current_policy = store.get("policy", {})
+        settings = {**current_policy, **values.get("policy", {})}
+        Policy(**settings)
+        delivery = values.get("delivery", {})
+        if delivery:
+            setup.validate_delivery(store.data_dir.parents[1],
+                                    delivery.get("delivery_target", store.get("delivery_target")),
+                                    delivery.get("dry_run", store.get("dry_run", True)))
+        interval_changed = False
+        if "tick_seconds" in values:
+            if values["tick_seconds"] < 1:
+                raise ValueError("tick_seconds must be positive")
+            if values["tick_seconds"] != store.get("tick_seconds", 60):
+                store.set("tick_seconds", values["tick_seconds"])
+                interval_changed = True
+        for name, enabled in values.get("sources", {}).items():
+            engine.toggle_source(name, enabled)
+        for key, value in {**values.get("sync", {}), **delivery}.items():
+            default = None if key == "delivery_target" else True
+            if value != store.get(key, default):
+                store.set(key, value)
+        if settings != current_policy:
+            store.set("policy", settings)
+        if store.db.total_changes != before:
+            store.set("generation", store.get("generation") + 1)
+            store.log("config.updated", {"fields": list(values)})
+    if interval_changed:
+        from .gateway_loop import request_tick
+        request_tick(store)
+    return {"ok": True}
+
+
+def state(store, engine, now=None):
+    from .gateway_loop import gateway_active
+    from .tracks import read_digest
+    now = time() if now is None else now
+    with store.transaction():
+        board = store.status()
+        snap = engine.snapshot(now)
+        timers = snap["timers"]
+        kinds = {str(r["id"]): "responsibility" if r["is_user_responsibility"] else "exploration"
+                 for r in board["active"]}
+        labels = engine.member_labels()
+        pressure = {key: {**p, "label": labels[key], "kind": kinds.get(key, "motive")}
+                    for key, p in snap["pressure"].items()}
+        target = store.get("delivery_target")
+        sent = store.db.execute("SELECT count(*) FROM deliveries WHERE at>?", (now - 86400,)).fetchone()[0]
+        return {
+            "setup": {"initialized": store.get("initialized", False), "worker_profile": setup.WORKER,
+                      **{k: store.get(k, True) for k in setup.SYNC}},
+            "runtime": {"paused": board["paused"], "quiet_active": engine._quiet(now),
+                        "running_run_id": snap["running"], "gateway_loop_active": gateway_active(store),
+                        "generation": board["generation"], "mode": engine.policy.mode, "now": now},
+            "schedule": engine.schedule_state(now, timers),
+            "delivery": {"channel_source": "default", "delivery_target": target,
+                         "dry_run": store.get("dry_run", True), "can_send": bool(target and engine.can_send(now)),
+                         "sent_last_24h": sent, "max_messages": engine.policy.max_messages,
+                         "available_targets": setup.targets(store.data_dir.parents[1])},
+            "budget": snap["budget"], "policy": asdict(engine.policy), "pressure": pressure,
+            **{k: board[k] for k in ("active", "waiting", "responsibilities")}, "active_limit": ACTIVE_LIMIT,
+            "ideas": store.ideas(), "idea_limit": IDEA_LIMIT,
+            "sources": {r["name"]: {"enabled": bool(r["enabled"]), "pending": bool(r["pending"]),
+                                    "high": SOURCES[r["name"]].high, "last_poll": r["last_poll"]}
+                        for r in store.db.execute("SELECT * FROM feeds")},
+            "timers": timers, "digests": {k: read_digest(store, k) for k in ("interests", "knowledge")},
+            "recent_runs": [{**dict(r), "targets": json.loads(r["targets"])} for r in store.db.execute(
+                "SELECT id,track,started,ended,spent,reserved,token_limit,targets FROM runs "
+                "ORDER BY started DESC,rowid DESC LIMIT 30")],
+            "recent_events": [{**dict(r), "detail": json.loads(r["detail"])} for r in store.db.execute(
+                "SELECT * FROM events ORDER BY at DESC,id DESC LIMIT 50")],
+        }
+
+
 def manage(store, engine, action, **args):
+    if action == "note":
+        item_id = args["item_id"]
+        return {"id": item_id, "title": store.item(item_id)["title"], "note": store.read_note(item_id)}
     if action == "status":
-        return {**store.status(), "scheduler": engine.snapshot(), "policy": asdict(policy(store)),
-                "delivery_target": store.get("delivery_target"), "dry_run": store.get("dry_run", True)}
+        return state(store, engine)
+    if action == "add_idea":
+        with store.transaction():
+            idea_id = store.add_idea(args.get("text", ""), tags=args.get("tags", ()))
+            return {"id": idea_id, "ideas": store.ideas()}
+    if action == "update_idea":
+        idea = store.update_idea(args.get("idea_id"), text=args.get("text"), tags=args.get("tags"))
+        return {"id": idea["id"], "idea": idea}
+    if action == "delete_idea":
+        store.discard_idea(args.get("idea_id"))
+        return {"deleted": True, "id": args["idea_id"]}
+    if action == "promote_idea":
+        item_id = store.promote_idea(args.get("idea_id"), **{k: args[k] for k in
+                                     ("keywords", "rss_sources", "is_user_responsibility") if k in args})
+        return {"item_id": item_id, "deleted_idea_id": args["idea_id"]}
     if action == "assign":
         deadline = args.get("deadline")
         if deadline:
@@ -48,21 +150,14 @@ def manage(store, engine, action, **args):
                                     tags=args.get("tags", ()), rss_sources=args.get("rss_sources", ()))
         return {"assigned": item_id}
     if action == "source":
-        with store.transaction():
-            engine.toggle_source(args["name"], args["enabled"])
-            store.control("stop")
-            store.log("source_changed", {"name": args["name"], "enabled": args["enabled"]})
+        if not args.get("name") or not isinstance(args.get("enabled"), bool):
+            raise ValueError("source requires name and enabled")
+        update_config(store, engine, {"sources": {args["name"]: args["enabled"]}})
     elif action == "budget":
-        from .engine import Policy
-        limits = {k: args[k] for k in ("cycle_tokens", "run_tokens", "reserve_tokens")}
-        if not 0 < limits["reserve_tokens"] <= limits["cycle_tokens"] or limits["run_tokens"] <= 0:
-            raise ValueError("require 0 < reserve <= cycle and run > 0")
-        with store.transaction():
-            settings = {**store.get("policy", {}), **limits}
-            Policy(**settings)
-            store.set("policy", settings)
-            store.control("stop")
-            store.log("budget_changed", limits)
+        fields = ("cycle_tokens", "run_tokens", "reserve_tokens")
+        if not all(k in args for k in fields):
+            raise ValueError("budget requires cycle_tokens, run_tokens and reserve_tokens")
+        update_config(store, engine, {"policy": {k: args[k] for k in fields}})
     elif action in ACTIONS:
         store.control(action, args.get("item_id"))
     else:
@@ -81,11 +176,25 @@ def control_arguments(parser):
         actions.add_parser(action, add_help=False)
     for action in ("pause_item", "resume_item", "complete", "cancel"):
         actions.add_parser(action, add_help=False).add_argument("item_id", type=int)
+    actions.add_parser("note", add_help=False).add_argument("item_id", type=int)
     assign = actions.add_parser("assign", add_help=False)
     assign.add_argument("title", nargs="+")
     assign.add_argument("--deadline")
     for arg in ("keywords", "tags", "rss_sources"):
         assign.add_argument("--" + arg.replace("_", "-"), action="append", default=[])
+    add = actions.add_parser("add_idea", add_help=False)
+    add.add_argument("text")
+    add.add_argument("--tags", action="append", default=[])
+    update = actions.add_parser("update_idea", add_help=False)
+    update.add_argument("idea_id", type=int)
+    update.add_argument("--text")
+    update.add_argument("--tags", nargs="*")
+    actions.add_parser("delete_idea", add_help=False).add_argument("idea_id", type=int)
+    promote = actions.add_parser("promote_idea", add_help=False)
+    promote.add_argument("idea_id", type=int)
+    promote.add_argument("--is-user-responsibility", action="store_true")
+    promote.add_argument("--keywords", action="append", default=[])
+    promote.add_argument("--rss-sources", action="append", default=[])
     source = actions.add_parser("source", add_help=False)
     source.add_argument("name")
     source.add_argument("switch", choices=("on", "off"))

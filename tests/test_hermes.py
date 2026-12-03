@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -19,7 +20,9 @@ PLUGIN = Path(__file__).resolve().parents[1]
 NAME = "proactive-agent"
 
 
-def test_worker_shortens_search_snippets_and_preserves_sources():
+def test_worker_shortens_search_snippets_and_preserves_sources(monkeypatch):
+    from proactive_agent import setup
+    monkeypatch.setattr(setup, "profile", lambda: "proactive")
     from types import SimpleNamespace
     from agent.tool_dispatch_helpers import make_tool_result_message
     from proactive_agent.integration import search_result_hook
@@ -36,6 +39,7 @@ def test_worker_shortens_search_snippets_and_preserves_sources():
         "web_search", trimmed, "search-1")["content"]
     assert hook(tool_name="web_extract", result=raw) is None
     assert hook(tool_name="web_search", result='{"success":false,"error":"network"}') is None
+    monkeypatch.setattr(setup, "profile", lambda: "default")
     user_hook = search_result_hook(SimpleNamespace(get_config=lambda key, default: "user"))
     assert user_hook(tool_name="web_search", result=raw) is None
 
@@ -55,7 +59,7 @@ def host(tmp_path, monkeypatch):
     for module in ("hermes_cli.main", "hermes_cli.plugins", "persistence_assembly", "tools.calls"):
         pytest.importorskip(module, exc_type=ModuleNotFoundError, reason=f"Hermes host dependency required for {module}")
 
-    for profile in (home, home / "profiles" / "research"):
+    for profile in (home,):
         (profile / "plugins").mkdir(parents=True)
         shutil.copytree(PLUGIN, profile / "plugins" / NAME,
                         ignore=shutil.ignore_patterns("tests", "__pycache__"))
@@ -79,7 +83,7 @@ def host(tmp_path, monkeypatch):
 def test_real_loader_tool_command_and_hook(host):
     home, python = host
     # Bind the admission hook to one DM through the normal control-plane CLI.
-    python("-m", "hermes_cli.main", "proactive", "pair", "research", "--to", "telegram:1234")
+    python("-m", "hermes_cli.main", "proactive", "setup", "--yes", "--to", "telegram:1234")
     (home / "plugin-data" / NAME / "knowledge.md").write_text("reviewed information")
     python("-c", textwrap.dedent("""
         import json
@@ -102,7 +106,7 @@ def test_real_loader_tool_command_and_hook(host):
         invoke_hook("post_gateway_admission", platform="telegram", text="compiler",
                     source={"chat_id":"1234","chat_type":"dm","thread_id":None})
         status = json.loads(slash("status", platform="cli"))
-        assert status["scheduler"]["pressure"][str(assigned)]["phasic"] > 0, status
+        assert status["pressure"][str(assigned)]["phasic"] > 0, status
         result = json.loads(handle_function_call("proactive_manage", {"action":"cancel","item_id":assigned},
                                                  task_id="t", session_id="s"))
         assert result == {"applied":"cancel"}, result
@@ -116,21 +120,20 @@ def test_real_cli_paired_profiles_share_controls_and_admission(host):
     def cli(*args):
         return python("-m", "hermes_cli.main", *args)
 
-    cli("proactive", "pair", "research")
-    cli("-p", "research", "proactive", "init-worker", "--peer", "default")
+    cli("proactive", "setup", "--yes")
     assigned = json.loads(cli("proactive", "assign", "release", "--rss-sources", "hermes-releases"))["assigned"]
     for source in ("hacker-news", "hermes-releases"):
         cli("proactive", "source", source, "off")
     cli("proactive", "pause")
-    assert json.loads(cli("-p", "research", "proactive", "tick")) == {"wake": False, "paused": True}
+    assert json.loads(cli("-p", "proactive", "proactive", "tick")) == {"wake": False, "paused": True}
     paused = json.loads(cli("proactive", "status"))
-    assert paused["paused"] and paused["dry_run"]
+    assert paused["runtime"]["paused"] and paused["delivery"]["dry_run"]
     assert paused["responsibilities"][0]["id"] == assigned
-    assert paused["scheduler"]["running"] is None
+    assert paused["runtime"]["running_run_id"] is None
     cli("proactive", "resume")
-    assert json.loads(cli("-p", "research", "proactive", "tick")) == {"wake": False, "paused": False}
+    assert json.loads(cli("-p", "proactive", "proactive", "tick")) == {"wake": False, "paused": False}
     resumed = json.loads(cli("proactive", "status"))
-    assert not resumed["paused"] and not any(resumed["scheduler"]["sources"].values())
+    assert not resumed["runtime"]["paused"] and not any(s["enabled"] for s in resumed["sources"].values())
     cli("proactive", "cancel", str(assigned))
     assert json.loads(cli("proactive", "status"))["responsibilities"] == []
 
@@ -182,16 +185,17 @@ class LoopbackModel(BaseHTTPRequestHandler):
 
 @pytest.mark.skipif(os.environ.get("PROACTIVE_TEST_CHAT") != "1",
                     reason="set PROACTIVE_TEST_CHAT=1 to start the native Hermes gateway and loopback model")
-def test_native_worker_writes_notes_releases_and_settles_usage(host):
+@pytest.mark.parametrize("gateway_driven", [False, True], ids=["cli-tick", "gateway-startup"])
+def test_native_worker_writes_notes_releases_and_settles_usage(host, gateway_driven):
     home, python = host
-    profile = home / "profiles/research"
+    profile = home / "profiles/proactive"
     with ThreadingHTTPServer(("127.0.0.1", 0), LoopbackModel) as server:
         server.offered = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             base = f"http://127.0.0.1:{server.server_port}/v1"
-            with (profile / "config.yaml").open("a") as config:
+            with (home / "config.yaml").open("a") as config:
                 config.write(f"model:\n  default: local-test\n  provider: custom\n  base_url: {base}\n"
                              "  api_key: loopback\n  context_length: 128000\n")
             # The native gateway inherits no real credentials, home, tools or external network proxy.
@@ -202,8 +206,7 @@ def test_native_worker_writes_notes_releases_and_settles_usage(host):
             def cli(*args):
                 return python("-m", "hermes_cli.main", *args, process_env=env)
 
-            cli("proactive", "pair", "research")
-            cli("-p", "research", "proactive", "init-worker", "--peer", "default")
+            cli("proactive", "setup", "--yes")
             cli("proactive", "configure", "--quiet-start", "0", "--quiet-end", "0")
             cli("proactive", "assign", "loopback research")
             for name in ("hacker-news", "hermes-releases"):
@@ -211,12 +214,32 @@ def test_native_worker_writes_notes_releases_and_settles_usage(host):
             with sqlite3.connect(home / "plugin-data/proactive-agent/data.db") as db:
                 db.execute("UPDATE items SET tonic=100 WHERE id=1")
                 db.commit()
-                result = json.loads(cli("-p", "research", "proactive", "tick"))
-                assert result["exit"] == 0 and result["track"] == "foreground"
+                if gateway_driven:
+                    command = [sys.executable, "-m", "hermes_cli.main", "gateway", "run", "--no-supervise"]
+                    with (home / "gateway-test.log").open("w") as log, subprocess.Popen(
+                        command, env={**env, "HERMES_DISABLE_LAZY_INSTALLS": "1"}, stdout=log, stderr=log
+                    ) as gateway:
+                        try:
+                            end = time.monotonic() + 75
+                            while not db.execute("SELECT 1 FROM runs WHERE ended IS NOT NULL").fetchone():
+                                assert gateway.poll() is None, "gateway exited before the wake"
+                                assert time.monotonic() < end, "gateway did not finish the first wake"
+                                time.sleep(0.25)
+                        finally:
+                            gateway.terminate()
+                            gateway.wait(timeout=30)
+                else:
+                    result = json.loads(cli("-p", "proactive", "proactive", "tick"))
+                    assert result["exit"] == 0 and result["track"] == "foreground"
                 expected = {"proactive_work", "web_search", "web_extract", "session_search"}
                 assert server.offered == [expected] * 2
-                note, goal, pressure = db.execute("SELECT note,goal,tonic FROM items WHERE id=1").fetchone()
-                assert "loopback observation" in note and goal == "open" and pressure == 0
+                note, goal = db.execute("SELECT note,goal FROM items WHERE id=1").fetchone()
+                assert "loopback observation" in note and goal == "open"
+                # A gateway may acquire the CLI lease and start accumulating tonic pressure
+                # before this reader opens. The finish snapshot is the release receipt.
+                released = db.execute("SELECT p.members_json FROM pressure_history p JOIN runs r "
+                                      "ON p.at=r.ended WHERE p.wake=0").fetchone()
+                assert json.loads(released[0])["1"]["total"] == 0
                 assert db.execute("SELECT spent,reserved FROM runs").fetchone() == (230, 0)
                 assert db.execute("SELECT count(*) FROM events WHERE kind='tool.called'").fetchone()[0] == 2
                 session_id = db.execute("SELECT session_id FROM run_sessions").fetchone()[0]
@@ -277,7 +300,7 @@ def test_native_send_mirrors_to_existing_profile_a_dm(host):
             """), process_env=env)
             text = "loopback research update"
             # The worker is running on B. Match the exact transport command and stdin of direct_send.
-            worker_env = {**env, "HERMES_HOME": str(home / "profiles/research")}
+            worker_env = {**env, "HERMES_HOME": str(home / "profiles/proactive")}
             receipt = json.loads(python("-m", "hermes_cli.main", "-p", "default", "send",
                                         "--to", "telegram:1234", "--json", "--file", "-",
                                         stdin=text, process_env=worker_env))

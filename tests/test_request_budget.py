@@ -16,6 +16,8 @@ def callbacks(tmp_path, monkeypatch):
     pytest.importorskip("gateway.session_context", exc_type=ModuleNotFoundError)
     from proactive_agent import hooks, integration
 
+    from proactive_agent import setup
+    monkeypatch.setattr(setup, "profile", lambda: "proactive")
     handles = {}
     ctx = SimpleNamespace(
         get_config=lambda key, default=None: "autonomous", session_source=lambda: "tool",

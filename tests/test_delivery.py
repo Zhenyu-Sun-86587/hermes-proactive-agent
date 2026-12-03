@@ -28,7 +28,7 @@ def test_direct_send_to_paired_profile_and_mirror_receipt(tmp_path, monkeypatch)
         store.set("dry_run", False)
         assert not send("MEDIA:/tmp/report.md")
         assert send("一份简报") and not send("一份简报")
-        assert sent == [(["-p", "personal", "send", "--to", "telegram:321", "--json", "--file", "-"], "一份简报")]
+        assert sent == [(["-p", "default", "send", "--to", "telegram:321", "--json", "--file", "-"], "一份简报")]
         assert store.get("unmirrored_message") is None
         store.control("pause")
         assert not send("暂停期间")

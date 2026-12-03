@@ -1,4 +1,4 @@
-"""Single-flight Profile B worker and direct Profile A delivery."""
+"""Single-flight proactive worker and direct default delivery."""
 import fcntl
 import hashlib
 import json
@@ -12,7 +12,7 @@ from dataclasses import asdict
 
 from hermes_cli.chat_launch import hermes_command
 
-from . import control, hooks, ownership, rss, tracks
+from . import control, hooks, ownership, rss, tracks, setup
 from .engine import Engine, Run
 
 
@@ -41,9 +41,8 @@ def _deliver(ctx, store, engine, run_id, text, report_through):
     receipts = store.get("delivery_hashes", [])
     if digest in receipts:
         return False
-    # The Profile A CLI performs a text-only direct send and its native session mirror.
-    profile = ctx.get_config("peer_profile", "default")
-    command = hermes_command(["-p", profile, "send", "--to", target, "--json", "--file", "-"])
+    # The default CLI performs a text-only direct send and its native session mirror.
+    command = hermes_command(["-p", "default", "send", "--to", target, "--json", "--file", "-"])
     if not engine.is_current(run_id) or not engine.can_send():
         return False
     result = subprocess.run(command, input=text, capture_output=True, text=True, timeout=75)
@@ -76,13 +75,13 @@ def execute(ctx, store, peer_home):
                                                       report_through=cutoff))
 
 
-def supervise(ctx, store, engine, run):
+def supervise(ctx, store, engine, run, stopping=None):
     seconds = ctx.get_config("run_seconds", 300)
     turns = ctx.get_config("max_turns", 8)
     if seconds <= 0 or turns <= 0:
         raise ValueError("run_seconds and max_turns must be positive")
-    hooks.require_native()
-    profile = ctx.profile_name
+    profile = setup.WORKER
+    hooks.require_native(setup._config(store.data_dir.parents[1] / "profiles" / profile))
     if run.track == "foreground":
         prompt = tracks.foreground_prompt(ctx, store, engine, run, store.data_dir.parents[1])
         payload = f"PROACTIVE_RUN {run.id}\n{prompt}"
@@ -100,7 +99,8 @@ def supervise(ctx, store, engine, run):
         try:
             child.stdin.write(payload)
             child.stdin.close()
-            while child.poll() is None and engine.is_current(run.id) and time.monotonic() < deadline:
+            while (child.poll() is None and (stopping is None or not stopping.is_set())
+                   and engine.is_current(run.id) and time.monotonic() < deadline):
                 time.sleep(0.25)
         finally:
             if child.poll() is None:
@@ -114,11 +114,11 @@ def supervise(ctx, store, engine, run):
     return child.returncode
 
 
-def _execute_admitted(ctx, store, engine, run, once):
+def _execute_admitted(ctx, store, engine, run, stopping=None):
     labels = None
     budget_stop = False
     try:
-        code = supervise(ctx, store, engine, run)
+        code = supervise(ctx, store, engine, run, stopping)
         if not code:
             labels = (store.get("release:" + run.id) if run.track == "foreground" else {})
     finally:
@@ -141,34 +141,41 @@ def _execute_admitted(ctx, store, engine, run, once):
         result["child_exit"] = code
     if not code and budget_stop:
         result["reason"] = "budget"
-    print(control.json_text(result), flush=True)
-    if once and failed:
-        raise SystemExit(1)
+    return result
+
+
+def heartbeat(ctx, store, stopping=None):
+    engine = Engine(store, control.policy(store))
+    if not store.get("paused"):
+        rss.poll(engine)
+    if stopping is not None and stopping.is_set():
+        return {"wake": False, "stopping": True}
+    with store.transaction():
+        # RSS is polled outside the lock. Apply any policy change committed during I/O.
+        engine.policy = control.policy(store)
+        run = engine.tick(housekeeping_due=tracks.housekeeping_due(store))
+    if not run:
+        return {"wake": False, "paused": store.get("paused")}
+    with ownership.hold(store, run.id):
+        return _execute_admitted(ctx, store, engine, run, stopping)
 
 
 def run_loop(ctx, store, *, once):
-    interval = ctx.get_config("tick_seconds", 60)
-    if interval <= 0:
-        raise ValueError("tick_seconds must be positive")
-    with (store.data_dir / "scheduler.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("another proactive scheduler is running") from None
-        Engine(store, control.policy(store)).restart(tick_seconds=interval if once else None)
-        while True:
-            if ctx.profile_name != store.get("worker_profile"):
-                raise ValueError("user changed the paired profile")
-            engine = Engine(store, control.policy(store))
-            run = None
-            if not store.get("paused"):
-                rss.poll(engine)
-                run = engine.tick(housekeeping_due=tracks.housekeeping_due(store))
-            if run:
-                with ownership.hold(store, run.id):
-                    _execute_admitted(ctx, store, engine, run, once)
-            elif once:
-                print(control.json_text({"wake": False, "paused": store.get("paused")}))
-            if once:
+    from .gateway_loop import request_tick, scheduler_lock
+
+    with scheduler_lock(store.data_dir, "cli") as acquired:
+        if not acquired:
+            if once and request_tick(store):
+                print(control.json_text({"queued": True}))
                 return
-            time.sleep(interval)
+            raise ValueError("另一个调度器正在运行")
+        Engine(store, control.policy(store)).restart(tick_seconds=store.get("tick_seconds", 60))
+        while True:
+            result = heartbeat(ctx, store)
+            print(control.json_text(result), flush=True)
+            if once:
+                if result.get("exit"):
+                    raise SystemExit(1)
+                return
+            due = store.get("last_heartbeat_at") + store.get("tick_seconds", 60)
+            time.sleep(max(0, due - time.time()))

@@ -24,7 +24,7 @@ def test_oneshot_foreground_exit(tmp_path, monkeypatch, capsys, reason, pending,
     pytest.importorskip("hermes_cli.chat_launch")
     from proactive_agent import runner
 
-    def supervised_session(ctx, store, engine, run):
+    def supervised_session(ctx, store, engine, run, stopping):
         if pending:
             engine.reserve(run.id, pending)
         if reason:
@@ -33,7 +33,7 @@ def test_oneshot_foreground_exit(tmp_path, monkeypatch, capsys, reason, pending,
 
     monkeypatch.setattr(runner, "supervise", supervised_session)
     monkeypatch.setattr(runner.rss, "poll", lambda engine: None)
-    ctx = SimpleNamespace(profile_name="research", get_config=lambda key, default: default)
+    ctx = SimpleNamespace(profile_name="proactive", get_config=lambda key, default: default)
     with Store(tmp_path) as store:
         engine = Engine(store)
         store.set("worker_profile", ctx.profile_name)

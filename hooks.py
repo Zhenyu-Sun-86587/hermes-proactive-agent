@@ -33,7 +33,7 @@ def require_native(config=None):
     model = cfg.get("model", {})
     model = model if isinstance(model, dict) else {}
     if model.get("openai_runtime") == "codex_app_server":
-        raise ValueError("Profile B requires the Hermes tool loop. Set model.openai_runtime to auto")
+        raise ValueError("proactive requires the Hermes tool loop. Set model.openai_runtime to auto")
     routes = [model, (cfg.get("auxiliary") or {}).get("proactive_housekeeping", {})]
     for key in ("fallback_providers", "fallback_model"):
         entries = cfg.get(key) or []
@@ -48,7 +48,7 @@ def require_native(config=None):
         settings = {**(named.get(name.removeprefix("custom:")) or {}), **route}
         mode = settings.get("api_mode") or settings.get("transport")
         if mode == "codex_app_server" or _agent_provider(name, settings.get("base_url")):
-            raise ValueError(f"Profile B requires native model requests for route {name or mode}")
+            raise ValueError(f"proactive requires native model requests for route {name or mode}")
 
 
 def bound_run(ctx, store, session_id="", task_id=""):
@@ -72,7 +72,7 @@ def _bind(ctx, store, engine, user_message, session_id, task_id, platform, is_fi
         return _blocked("Expected an admitted proactive run")
     match = RUN_HEADER.match(user_message)
     if platform != "tool" and ctx.session_source() != "tool":
-        return _blocked("Expected a Profile B tool session")
+        return _blocked("Expected a proactive tool session")
     if not match or not is_first_turn or not session_id:
         return _blocked("Expected a fresh, admitted proactive run")
     try:
@@ -233,9 +233,10 @@ def _bounded(request, remaining, api_mode, route, receipt, counted=None, *, allo
 
 def register(ctx):
     from .integration import worker_store
+    from .setup import WORKER, profile
 
     def worker():
-        return ctx.get_config("role", "user") == "autonomous"
+        return profile() == WORKER
 
     def bind(*, user_message, session_id, task_id="", platform="", is_first_turn=False, **kwargs):
         if worker():

@@ -1,0 +1,209 @@
+"""Shared Web Dashboard and Desktop REST router for the active Hermes home."""
+import importlib.util
+import json
+import subprocess
+import sys
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+from hermes_cli.chat_launch import hermes_command
+from pydantic import BaseModel, ConfigDict
+
+# Hermes loads this file as a standalone module. Give sibling modules package-relative
+# imports rooted at this particular installation (a process can serve multiple homes).
+directory = Path(__file__).resolve().parents[1]
+package = "_proactive_dashboard_" + sha256(str(directory).encode()).hexdigest()[:16]
+if package not in sys.modules:
+    spec = importlib.util.spec_from_file_location(package, directory / "__init__.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[package] = module
+    spec.loader.exec_module(module)
+control = importlib.import_module(package + ".control")
+setup = importlib.import_module(package + ".setup")
+gateway_loop = importlib.import_module(package + ".gateway_loop")
+Engine = importlib.import_module(package + ".engine").Engine
+ledger = importlib.import_module(package + ".store")
+
+
+class ContractRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def endpoint(request):
+            try:
+                return await handle(request)
+            except RequestValidationError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except ledger.MissingRecord as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        return endpoint
+
+
+router = APIRouter(route_class=ContractRoute)
+
+
+@contextmanager
+def opened():
+    if setup.profile() not in ("default", setup.WORKER):
+        raise HTTPException(403, "此面板仅供 default 和 proactive 使用")
+    with ledger.Store(setup.root_home() / "plugin-data" / setup.PLUGIN) as store:
+        yield store, Engine(store, control.policy(store))
+
+
+class Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class Idea(Body):
+    text: str
+    tags: list[str] = []
+
+
+class EditIdea(Body):
+    text: str | None = None
+    tags: list[str] | None = None
+
+
+class Promotion(Body):
+    is_user_responsibility: bool = False
+    keywords: list[str] = []
+    rss_sources: list[str] = []
+
+
+class Item(Promotion):
+    title: str
+    is_user_responsibility: bool = True
+    deadline: float | None = None
+    tags: list[str] = []
+
+
+class ItemAction(Body):
+    action: Literal["pause_item", "resume_item", "complete", "cancel"]
+
+
+class SchedulerAction(Body):
+    action: Literal["pause", "resume", "stop", "tick"]
+
+
+class PolicyUpdate(Body):
+    timezone: str | None = None
+    quiet_start: int | None = None
+    quiet_end: int | None = None
+    max_messages: int | None = None
+    mode: Literal["pressure", "heartbeat"] | None = None
+    cycle_tokens: int | None = None
+    run_tokens: int | None = None
+    reserve_tokens: int | None = None
+    refractory_seconds: int | None = None
+
+
+class Delivery(Body):
+    delivery_target: str | None = None
+    dry_run: bool | None = None
+
+
+class Sync(Body):
+    sync_default_memory: bool | None = None
+    sync_default_conversation: bool | None = None
+    share_knowledge_to_default: bool | None = None
+
+
+class Config(Body):
+    policy: PolicyUpdate | None = None
+    delivery: Delivery | None = None
+    sync: Sync | None = None
+    sources: dict[str, bool] | None = None
+    tick_seconds: int | None = None
+
+
+@router.get("/state")
+def state():
+    with opened() as (store, engine):
+        return control.state(store, engine)
+
+
+@router.get("/pressure-history")
+def pressure_history(hours: int = Query(48, gt=0, le=168)):
+    with opened() as (_, engine):
+        return engine.pressure_history(hours)
+
+
+@router.get("/items/{item_id}/note")
+def note(item_id: int):
+    return manage("note", item_id=item_id)
+
+
+def manage(action, **args):
+    with opened() as (store, engine):
+        return control.manage(store, engine, action, **args)
+
+
+@router.post("/ideas")
+def add_idea(body: Idea):
+    return manage("add_idea", **body.model_dump())
+
+
+@router.patch("/ideas/{idea_id}")
+def edit_idea(idea_id: int, body: EditIdea):
+    if any(value is None for value in body.model_dump(exclude_unset=True).values()):
+        raise ValueError("text and tags must have values")
+    return manage("update_idea", idea_id=idea_id, **body.model_dump())
+
+
+@router.delete("/ideas/{idea_id}")
+def delete_idea(idea_id: int):
+    return manage("delete_idea", idea_id=idea_id)
+
+
+@router.post("/ideas/{idea_id}/promote")
+def promote(idea_id: int, body: Promotion):
+    return manage("promote_idea", idea_id=idea_id, **body.model_dump())
+
+
+@router.post("/items")
+def add_item(body: Item):
+    with opened() as (store, _):
+        return {"id": store.create_item(**body.model_dump())}
+
+
+@router.post("/items/{item_id}/action")
+def item_action(item_id: int, body: ItemAction):
+    return manage(body.action, item_id=item_id)
+
+
+@router.post("/control")
+def scheduler(body: SchedulerAction):
+    if body.action != "tick":
+        result = manage(body.action)
+    else:
+        with opened() as (store, _):
+            if not store.get("initialized"):
+                raise HTTPException(409, "请先运行 hermes proactive setup")
+            if gateway_loop.request_tick(store):
+                result = {"queued": True}
+            else:
+                cmd = hermes_command(["-p", setup.WORKER, "proactive", "tick"])
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                if proc.returncode:
+                    raise HTTPException(409, "单步心跳失败，请查看最近运行与事件")
+                result = json.loads(proc.stdout)
+    return {"applied": body.action, "result": result}
+
+
+@router.put("/config")
+def configure(body: Config):
+    values = body.model_dump(exclude_unset=True)
+    for key, group in values.items():
+        if group is None or isinstance(group, dict) and any(
+            v is None and (key, k) != ("delivery", "delivery_target") for k, v in group.items()
+        ):
+            raise ValueError("configuration fields must have values")
+    with opened() as (store, engine):
+        return control.update_config(store, engine, values)

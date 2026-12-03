@@ -1,0 +1,14 @@
+{
+  "name": "proactive-agent",
+  "label": "Proactive",
+  "description": "主动调度、压力曲线、灵感与研究事项",
+  "icon": "Activity",
+  "version": "0.2.0",
+  "tab": {
+    "path": "/proactive",
+    "position": "after:skills"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

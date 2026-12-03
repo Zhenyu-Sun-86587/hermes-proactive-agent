@@ -2,7 +2,7 @@
 
 
 def register(ctx):
-    from . import integration, hooks
+    from . import integration, hooks, setup, gateway_loop
     from .tracks import WORK_SCHEMA
     from .control import MANAGE_SCHEMA, STATUS_SCHEMA
 
@@ -10,17 +10,18 @@ def register(ctx):
         ctx.register_tool(
             name=schema["name"], toolset="proactive", schema=schema,
             handler=integration.tool_handler(ctx, schema["name"]),
-            check_fn=lambda: ctx.get_config("role", "user") == "user",
+            check_fn=lambda: setup.profile() == "default",
         )
     ctx.register_tool(
         name="proactive_work", toolset="proactive_worker", schema=WORK_SCHEMA,
         handler=integration.worker_handler(ctx),
-        check_fn=lambda: ctx.get_config("role", "user") == "autonomous",
+        check_fn=lambda: setup.profile() == setup.WORKER,
     )
     hooks.register(ctx)
+    gateway_loop.register(ctx)
     ctx.register_command(
         "proactive_agent", integration.command_handler(ctx), description="管理主动研究、预算与用户责任",
-        args_hint="[status|assign|stop|pause|resume|cancel|complete|source|budget]",
+        args_hint="[status|assign|stop|pause|resume|add_idea|update_idea|delete_idea|promote_idea|source|budget]",
         busy_policy="dispatch",
     )
     ctx.register_cli_command("proactive", "Run or control proactive research",

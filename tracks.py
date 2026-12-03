@@ -1,4 +1,4 @@
-"""Fresh Profile B model sessions with a deliberately small action vocabulary."""
+"""Fresh proactive model sessions with a deliberately small action vocabulary."""
 from __future__ import annotations
 
 import json
@@ -42,13 +42,13 @@ ideas() reads the idea pool; responsibilities(offset) pages through ALL open obl
 idea(text,tags) saves a lead; explore(title,keywords,tags,rss_sources) creates an autonomous item;
 close(id,goal) ends autonomous items only (done/abandoned/impossible);
 schedule(id,at,purpose) requests a future ISO 8601 time with explicit timezone;
-source(name,enabled) toggles a built-in feed; send(text) sends directly to the paired user if allowed;
+source(name,enabled) toggles a built-in feed; send(text) sends directly to the user in default if allowed;
 finish(labels) ends this session. labels is an object mapping only handled pressure IDs to
 satisfied (relief only), momentum (promising unfinished work), no_progress, or blocked.
 Call finish even when nothing was handled, with an empty labels object. End the chat after finish."""
 WORK_SCHEMA = {
     "name": "proactive_work",
-    "description": "Read feed entries and research notes, record findings, schedule a review, send to the paired user, or finish with semantic pressure labels.",
+    "description": "Read feed entries and research notes, record findings, schedule a review, send to the user in default, or finish with semantic pressure labels.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -236,7 +236,7 @@ def _review_output_limit(available, config):
         return min(1500, available)
     cap = (task.get("extra_body") or {}).get("max_tokens")
     if type(cap) is not int or cap < 1:
-        raise ValueError("Run proactive init-worker on Profile B to configure the DeepSeek output cap")
+        raise ValueError("Run hermes proactive setup to configure the DeepSeek output cap")
     return cap
 
 
@@ -281,9 +281,23 @@ def _responsibilities(store, offset):
     return {"count": len(items), "offset": offset, "items": [_brief(i) for i in items[offset:offset+12]]}
 
 
+def synced_conversation(store, home, since):
+    if not store.get("sync_default_conversation", True):
+        return []
+    return conversation_window(home, since, delivery_target=store.get("delivery_target"))
+
+
+def default_memory(store, home):
+    if not store.get("sync_default_memory", True):
+        return {}
+    folder = Path(home) / "memories"
+    return {name: _clip((folder / name).read_text(encoding="utf-8"), 1200)
+            for name in ("USER.md", "MEMORY.md") if (folder / name).is_file()}
+
+
 def foreground_prompt(ctx, store, engine, run, home):
-    """Build the user prompt passed to the new Profile B Hermes chat subprocess."""
-    conversation = conversation_window(home, run.since, delivery_target=store.get("delivery_target"))
+    """Build the user prompt passed to the new proactive Hermes chat subprocess."""
+    conversation = synced_conversation(store, home, run.since)
     with store.transaction():
         _current(engine, run)
         snapshot = engine.snapshot()
@@ -301,6 +315,7 @@ def foreground_prompt(ctx, store, engine, run, home):
             "active": [_brief(i) for i in active],
             "recent_target_records": recent,
             "responsibilities": _responsibilities(store, 0), "conversation": conversation,
+            "default_memory": default_memory(store, home),
             "recalled": [_clip(i["text"], 240) for i in store.recall_ideas(time.time())],
             "interests": _clip(read_digest(store, "interests"), 800),
         }
@@ -328,7 +343,7 @@ def foreground_action(store, engine, run_id, args, send):
             result = _act(store, engine, args)
             store.log("foreground_action", {"action": action, "id": args.get("id"), "run": run_id})
             return {"result": result}
-    # Delivery rechecks the live run immediately before contacting Profile A.
+    # Delivery rechecks the live run immediately before contacting default.
     return {"sent": send(args["text"])}
 
 
@@ -480,9 +495,9 @@ def _housekeeping(ctx, store, engine, run, home, conversation, send):
     retained, body = _note_parts(note)
     excerpt = _clip(body, room // 4)
     authority = [m["text"] for m in conversation if m["role"] == "user"]
-    user_file = Path(home) / "memories" / "USER.md"
-    if user_file.exists():
-        authority.append(_clip(user_file.read_text(encoding="utf-8"), 1200))
+    memory = default_memory(store, home)
+    if "USER.md" in memory:
+        authority.append(memory["USER.md"])
     ideas = store.ideas()
     # Activity from the owner counts even while an item is waiting or paused.
     last_contact = {r[0]: r[1] for r in store.db.execute("""
@@ -494,7 +509,7 @@ def _housekeeping(ctx, store, engine, run, home, conversation, send):
              if max(i["created_at"], last_contact.get(i["id"], 0)) < cutoff - 14 * 86400]
     authority = _fit_rows(authority[::-1], room // 6)
     context = {
-        "user_evidence": authority, "previous_interests": _clip(read_digest(store, "interests"), room // 16),
+        "user_evidence": authority, "memory_notes": memory.get("MEMORY.md", ""), "previous_interests": _clip(read_digest(store, "interests"), room // 16),
         "previous_knowledge": read_digest(store, "knowledge"),
         "note_to_compact": excerpt,
         "research": _fit_rows([_clip(store.read_note(i["id"])[-600:], 350)
@@ -511,10 +526,11 @@ def _housekeeping(ctx, store, engine, run, home, conversation, send):
             compact = response["compact"].strip()
             if len(compact) < len(excerpt):
                 store.replace_note(item_id, note, retained + "\n" + compact + "\n" + body[len(excerpt):])
-        known = {idea[0] for idea in context["ideas"]}
+        shown = {row[0] for row in context["ideas"]}
+        known = {idea["id"]: idea for idea in ideas if idea["id"] in shown}
         for idea_id in response["discard_ideas"]:
             if idea_id in known:
-                store.discard_idea(idea_id)
+                store.discard_idea(idea_id, reviewed=known[idea_id])
         store.log("housekeeping", {"interests_updated": updated, "reviewed_item": item_id})
     if should_report and engine.can_send():
         # Global notes and ideas are appropriate maintenance inputs, but can describe
@@ -535,6 +551,5 @@ def run_track(ctx, store, engine, run, profile_a_home, send):
     _current(engine, run)
     if run.track != "housekeeping":
         raise ValueError("only housekeeping uses the auxiliary model")
-    conversation = conversation_window(profile_a_home, time.time() - 7 * 86400,
-                                       delivery_target=store.get("delivery_target"))
+    conversation = synced_conversation(store, profile_a_home, time.time() - 7 * 86400)
     return _housekeeping(ctx, store, engine, run, profile_a_home, conversation, send)

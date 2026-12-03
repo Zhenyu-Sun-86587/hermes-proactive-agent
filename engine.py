@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from time import time
 from uuid import uuid4
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import ownership
 from .rss import SOURCES
@@ -34,13 +34,16 @@ class Policy:
     mode: str = "pressure"
 
     def __post_init__(self):
-        if not 0 <= self.reserve_tokens <= self.cycle_tokens or self.run_tokens <= 0:
+        if self.cycle_tokens <= 0 or not 0 <= self.reserve_tokens <= self.cycle_tokens or self.run_tokens <= 0:
             raise ValueError("Invalid cycle, reserve or per-run budget")
         if self.refractory_seconds <= 0 or self.max_messages < 0:
             raise ValueError("Invalid refractory period or message limit")
         if not (0 <= self.quiet_start < 24 and 0 <= self.quiet_end < 24):
             raise ValueError("Quiet hours must be between 0 and 23")
-        ZoneInfo(self.timezone)
+        try:
+            ZoneInfo(self.timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError("Unknown time zone") from exc
         if self.mode not in ("pressure", "heartbeat"):
             raise ValueError("Unknown scheduler mode")
 
@@ -57,6 +60,10 @@ class Run:
 
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS pressure_history(
+ id INTEGER PRIMARY KEY, at REAL NOT NULL, max_pressure REAL NOT NULL, top3_score REAL NOT NULL,
+ wake INTEGER NOT NULL, members_json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS pressure_history_at ON pressure_history(at);
 CREATE TABLE IF NOT EXISTS motives(
  name TEXT PRIMARY KEY, tonic REAL NOT NULL DEFAULT 0, phasic REAL NOT NULL DEFAULT 0,
  backoff REAL NOT NULL DEFAULT 1, waiting INTEGER NOT NULL DEFAULT 0);
@@ -92,11 +99,15 @@ def timestamp(now):
     return time() if now is None else now
 
 
+def top_scores(scores):
+    top = sorted(scores, reverse=True)[:3]
+    return max(top, default=0), sum(p * w for p, w in zip(top, (1, 0.5, 0.25)))
+
+
 def hazard(scores, seconds):
     """Probability integrated over a heartbeat interval at the observed pressure."""
-    top = sorted(scores, reverse=True)[:3]
-    score = sum(p * weight for p, weight in zip(top, (1, 0.5, 0.25)))
-    if max(top, default=0) >= 100 or score >= 120:
+    maximum, score = top_scores(scores)
+    if maximum >= 100 or score >= 120:
         return 1.0
     if score <= 50:
         return 0.0
@@ -164,6 +175,76 @@ class Engine:
                       total=min(100.0, r["tonic"] + r["phasic"]))
             for key, r in members
         }
+
+    def member_labels(self):
+        return {"curiosity": "好奇探索", "care": "交流关怀",
+                **{str(r["id"]): r["title"] for r in self.db.execute("SELECT id,title FROM items")}}
+
+    def record_pressure(self, now, *, wake=False, force=False):
+        last = self.db.execute("SELECT max(at) FROM pressure_history").fetchone()[0]
+        if not (wake or force) and last is not None and now - last < 60:
+            return
+        members = self._pressure()
+        maximum, score = top_scores(r["total"] for r in members.values())
+        self.db.execute("INSERT INTO pressure_history(at,max_pressure,top3_score,wake,members_json)"
+                        " VALUES(?,?,?,?,?)", (now, maximum, score, wake, json.dumps(members)))
+        self.db.execute("DELETE FROM pressure_history WHERE at<?", (now - 7 * DAY,))
+        self.db.execute("DELETE FROM pressure_history WHERE id IN (SELECT id FROM pressure_history "
+                        "ORDER BY at DESC,id DESC LIMIT -1 OFFSET 2000)")
+
+    def pressure_history(self, hours, now=None):
+        now = timestamp(now)
+        rows = self.db.execute("SELECT * FROM pressure_history WHERE at BETWEEN ? AND ? ORDER BY at,id",
+                               (now - hours * HOUR, now))
+        series = [dict(at=r["at"], max_pressure=r["max_pressure"], top3_score=r["top3_score"],
+                       wake=bool(r["wake"]), members=json.loads(r["members_json"])) for r in rows]
+        return {"hours": hours, "series": series, "labels": self.member_labels()}
+
+    def schedule_state(self, now, timers):
+        origin = self.store.get("origin")
+        interval = self.store.get("tick_seconds", 60)
+        tick = self.store.get("last_heartbeat_at")
+        heartbeat = max(now, (tick if tick is not None else now) + interval)
+        last = self.store.get("last_wake")
+        cooldown = None if last is None else last + self.policy.refractory_seconds
+        first = max(self.store.get("resumed_at"), last if last is not None else origin - 1)
+        deadline = min((r["deadline"] for r in self._active() if r["is_user_responsibility"]
+                        and r["deadline"] is not None and r["deadline"] > first), default=None)
+        timer = min((r["at_time"] for r in timers), default=None)
+        report = origin + (self.store.get("maintenance_cycle") + 1) * DAY
+        # Deadlines bypass pressure cooldown. In fixed cadence mode all foreground work waits.
+        gate = (last if last is not None else origin) + self.policy.refractory_seconds
+        earliest = gate if self.policy.mode == "heartbeat" else cooldown or now
+        # Compare actual evaluation slots. Ties retain tick() priority: maintenance,
+        # deadline, timer, feed, then the probabilistic pressure evaluation.
+        def evaluation(at):
+            steps = max(0, math.ceil((at - heartbeat) / interval))
+            return heartbeat + steps * interval
+
+        period = report if self._allowance("housekeeping", now) else origin + (self._cycle(now) + 1) * DAY
+        candidates = [(evaluation(period), "period_report")]
+        if self._allowance("foreground", now):
+            if deadline is not None:
+                eligible = max(deadline, gate) if self.policy.mode == "heartbeat" else deadline
+                candidates.append((evaluation(eligible), "deadline"))
+            if timer is not None:
+                candidates.append((evaluation(max(earliest, timer)), "timer"))
+            pending_feed = self.db.execute("SELECT 1 FROM feeds WHERE enabled=1 AND pending=1 LIMIT 1").fetchone()
+            if pending_feed:
+                candidates.append((evaluation(earliest), "rss"))
+            scores = (r["total"] for r in self._pressure().values())
+            if self.policy.mode == "heartbeat" or earliest > heartbeat or hazard(scores, interval) > 0:
+                reason = "refractory_cooldown" if earliest > heartbeat else "heartbeat"
+                candidates.append((evaluation(earliest), reason))
+        estimate, reason = min(candidates, key=lambda c: c[0])
+        if self.store.get("paused"):
+            estimate, reason = None, "paused"
+        elif self._running():
+            estimate, reason = None, "running"
+        return dict(tick_seconds=interval, last_tick_at=tick, next_heartbeat_at=heartbeat,
+                    last_wake_at=last, refractory_until=cooldown, next_timer_at=timer,
+                    next_deadline_at=deadline, last_report_at=self.store.get("last_report_at"),
+                    next_report_at=report, estimated_next_run_at=estimate, estimated_next_reason=reason)
 
     def _advance(self, now):
         previous = self.store.get("pressure_at")
@@ -241,9 +322,11 @@ class Engine:
             paused = self.store.get("paused", False)
             if not paused:
                 self._advance(now)
+            discharged = self.db.execute("SELECT tonic+phasic FROM motives WHERE name='care'").fetchone()[0] > 0
             self.db.execute("UPDATE motives SET tonic=0,phasic=0,backoff=1,waiting=0 WHERE name='care'")
             self.store.set("last_chat", now)
             self._pulse(text, None, 12.0, now, paused=paused)
+            self.record_pressure(now, force=discharged)
 
     def toggle_source(self, name, enabled):
         if name not in SOURCES:
@@ -284,6 +367,8 @@ class Engine:
             if new or not baseline:
                 self.store.log("rss.update" if baseline else "rss.baseline", {"source": name, "entries": new}, now)
 
+            self.record_pressure(now)
+
     def entries(self, query="", limit=12):
         rows = self.db.execute(
             "SELECT e.* FROM feed_entries e JOIN feeds f ON f.name=e.source WHERE f.enabled=1 "
@@ -320,7 +405,10 @@ class Engine:
         run = self.db.execute("SELECT id FROM runs WHERE ended IS NULL").fetchone()
         return dict(paused=self.store.get("paused", False), pressure=self._pressure(), budget=self._budget(now),
                     sources={r[0]: bool(r[1]) for r in self.db.execute("SELECT name,enabled FROM feeds")},
-                    timers=[dict(r) for r in self.db.execute("SELECT * FROM timers ORDER BY at_time")],
+                    timers=[dict(r) for r in self.db.execute(
+                        "SELECT t.id,t.at_time,t.purpose,t.item_id FROM timers t JOIN items i ON i.id=t.item_id "
+                        "WHERE i.goal='open' AND i.attention!='paused' AND i.backoff>0.25 AND i.revision=t.revision "
+                        "ORDER BY t.at_time,t.id")],
                     running=run[0] if run else None)
 
     def _running(self):
@@ -407,6 +495,8 @@ class Engine:
         self.store.log("run.finished", {"run": run["id"], "interrupted": labels is None, "valid": valid,
                                         "labels": labels, "tokens": run["spent"], "unsettled": run["reserved"]}, now)
 
+        self.record_pressure(now, force=True)
+
     def finish(self, run_id, labels, now=None):
         with self.store.transaction():
             run = self._running()
@@ -453,6 +543,14 @@ class Engine:
         return run
 
     def tick(self, now=None, housekeeping_due=False, draw=None):
+        now = timestamp(now)
+        with self.store.transaction():
+            self.store.set("last_heartbeat_at", now)
+            run = self._tick(now, housekeeping_due, draw)
+            self.record_pressure(now, wake=run is not None)
+            return run
+
+    def _tick(self, now, housekeeping_due, draw):
         now = timestamp(now)
         with self.store.transaction():
             if self.store.get("paused", False):

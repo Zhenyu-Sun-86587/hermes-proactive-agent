@@ -86,6 +86,10 @@ def _item_dict(row):
     return item
 
 
+class MissingRecord(ValueError):
+    pass
+
+
 class Store:
     def __init__(self, data_dir: Path):
         self.data_dir = Path(data_dir)
@@ -139,7 +143,7 @@ class Store:
     def _row(self, item_id):
         row = self.db.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
         if row is None:
-            raise ValueError(f"unknown item {item_id}")
+            raise MissingRecord(f"unknown item {item_id}")
         return row
 
     def item(self, item_id):
@@ -230,7 +234,7 @@ class Store:
             return True
 
     def control(self, action, item_id=None, *, now=None):
-        """Apply a Profile A decision; invalidate previously admitted worker writes."""
+        """Apply a default decision; invalidate previously admitted worker writes."""
         now = _time(now)
         with self.transaction():
             if action in ("pause", "resume"):
@@ -294,9 +298,43 @@ class Store:
                 self.log("note_compacted", {"id": item_id, "characters": len(after)}, now)
             return bool(changed)
 
+    @staticmethod
+    def _idea(row):
+        last = row["last_recalled"]
+        return {**dict(row), "tags": json.loads(row["tags"]),
+                "cooldown_until": None if last is None else last + DAY}
+
+    def idea(self, idea_id):
+        row = self.db.execute("SELECT * FROM ideas WHERE id=?", (idea_id,)).fetchone()
+        if row is None:
+            raise MissingRecord(f"unknown idea {idea_id}")
+        return self._idea(row)
+
+    def update_idea(self, idea_id, *, text=None, tags=None):
+        if text is None and tags is None:
+            raise ValueError("provide text or tags")
+        with self.transaction():
+            idea = self.idea(idea_id)
+            title = idea["text"] if text is None else text.strip()
+            if not title:
+                raise ValueError("idea text required")
+            if self.db.execute("SELECT 1 FROM ideas WHERE text=? AND id!=?", (title, idea_id)).fetchone():
+                raise ValueError("another idea already has this text")
+            self.db.execute("UPDATE ideas SET text=?,tags=? WHERE id=?",
+                            (title, _labels(idea["tags"] if tags is None else tags), idea_id))
+            self.log("idea_updated", {"id": idea_id})
+            return self.idea(idea_id)
+
+    def promote_idea(self, idea_id, **fields):
+        with self.transaction():
+            idea = self.idea(idea_id)
+            item_id = self.create_item(idea["text"], tags=idea["tags"], **fields)
+            self.discard_idea(idea_id)
+            return item_id
+
     def ideas(self):
         rows = self.db.execute("SELECT * FROM ideas ORDER BY id")
-        return [{**dict(r), "tags": json.loads(r["tags"])} for r in rows]
+        return [self._idea(r) for r in rows]
 
     def add_idea(self, text, *, tags=(), now=None):
         now = _time(now)
@@ -317,9 +355,16 @@ class Store:
             self.log("idea_added", {"id": cursor.lastrowid, "text": text}, now)
             return cursor.lastrowid
 
-    def discard_idea(self, idea_id, *, now=None):
+    def discard_idea(self, idea_id, *, now=None, reviewed=None):
         with self.transaction():
-            if self.db.execute("DELETE FROM ideas WHERE id=?", (idea_id,)).rowcount:
+            if reviewed is not None:
+                deleted = self.db.execute("DELETE FROM ideas WHERE id=? AND text=? AND tags=?",
+                                          (idea_id, reviewed["text"], _labels(reviewed["tags"]))).rowcount
+            else:
+                deleted = self.db.execute("DELETE FROM ideas WHERE id=?", (idea_id,)).rowcount
+                if not deleted:
+                    raise MissingRecord(f"unknown idea {idea_id}")
+            if deleted:
                 self.log("idea_removed", {"id": idea_id}, now)
 
     def recall_ideas(self, now):

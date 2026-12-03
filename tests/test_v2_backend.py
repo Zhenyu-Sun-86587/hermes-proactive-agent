@@ -1,0 +1,268 @@
+import argparse
+import asyncio
+import importlib.util
+import json
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+from hermes_yaml import safe_load
+
+from proactive_agent import control, gateway_loop, integration, runner, setup, tracks
+from proactive_agent.engine import DAY, Engine, Policy
+from proactive_agent.store import Store
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    root = tmp_path / "home"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    (root / "config.yaml").write_text(
+        "model: {default: test, provider: custom}\nweb: {search_backend: searxng}\n"
+        "plugins: {enabled: [other-plugin]}\n")
+    (root / ".env").write_text("TEST_KEY=fixture-only\n")
+    (root / "channel_directory.json").write_text(json.dumps({"platforms": {"telegram": [
+        {"id": "123:42", "thread_id": "42", "type": "dm"}, {"id": "999", "type": "group"}]}}))
+    return root
+
+
+def options(*args):
+    parser = argparse.ArgumentParser()
+    integration.setup_cli(parser)
+    return parser.parse_args(["setup", *args])
+
+
+def provision(home, *args):
+    with Store(home / "plugin-data" / setup.PLUGIN) as store:
+        return setup.run(store, Engine(store, control.policy(store)), options(*args))
+
+
+def test_setup_inherits_once_and_limits_profile(home, monkeypatch):
+    for _ in range(2):
+        assert provision(home, "--yes") == {"initialized": True, "worker_profile": "proactive", "dry_run": True}
+    worker, = (home / "profiles").iterdir()
+    assert worker.name == "proactive"
+    assert (worker / ".env").read_bytes() == (home / ".env").read_bytes()
+    assert (worker / ".env").stat().st_mode & 0o777 == 0o600
+    assert (worker / "plugins/proactive-agent").is_symlink()
+    cfg = safe_load((worker / "config.yaml").read_text())
+    assert cfg["model"] == {"default": "test", "provider": "custom"}
+    assert cfg["web"]["search_backend"] == "searxng"
+    assert cfg["platforms"]["telegram"]["enabled"] is False
+    assert "other-plugin" in safe_load((home / "config.yaml").read_text())["plugins"]["enabled"]
+    with integration.user_store(None) as store:
+        assert store.get("delivery_target") == "telegram:123:42"
+        assert all(store.get(k) is True for k in setup.SYNC)
+    monkeypatch.setenv("HERMES_HOME", str(worker))
+    with integration.worker_store(None) as store:
+        assert store.data_dir == home / "plugin-data/proactive-agent"
+    with pytest.raises(ValueError, match="default"):
+        integration.cli(None, options("--yes"))
+    monkeypatch.setenv("HERMES_HOME", str(home / "profiles/another"))
+    with pytest.raises(ValueError, match="proactive"):
+        integration.worker_store(None)
+
+
+def test_interactive_setup_and_private_sync(home, monkeypatch):
+    from hermes_cli import setup as prompts
+    answers = {"模型名": "custom-model", "Provider": "custom", "时区": "Asia/Shanghai"}
+    monkeypatch.setattr(prompts, "prompt", lambda label, default=None: answers.get(label, default))
+    monkeypatch.setattr(prompts, "prompt_choice", lambda *args, **kw: 1)
+    monkeypatch.setattr(prompts, "prompt_yes_no", lambda label, default: False)
+    provision(home)
+    cfg = safe_load((home / "profiles/proactive/config.yaml").read_text())
+    assert cfg["model"]["default"] == "custom-model"
+    with integration.user_store(None) as store:
+        assert not any(store.get(k) for k in setup.SYNC)
+        (home / "memories").mkdir()
+        for file in ("MEMORY.md", "USER.md"):
+            (home / "memories" / file).write_text(file + " content")
+        assert not tracks.default_memory(store, home)
+        store.set("sync_default_memory", True)
+        assert len(tracks.default_memory(store, home)) == 2
+        monkeypatch.setattr(tracks, "conversation_window", lambda *a, **kw: ["recent"])
+        assert tracks.synced_conversation(store, home, 0) == []
+        store.set("sync_default_conversation", True)
+        assert tracks.synced_conversation(store, home, 0) == ["recent"]
+        engine = Engine(store, control.policy(store))
+        assert not any(engine.snapshot()["sources"].values())
+        assert engine.policy.timezone == "Asia/Shanghai"
+        (store.data_dir / "knowledge.md").write_text("reviewed")
+        ctx = SimpleNamespace(session_source=lambda: "cli", in_delegated_child=lambda **kw: False,
+                              fork_origin=lambda: None, turn_origin=lambda: None, current_cron_execution=lambda: None)
+        before = integration.turn_hook(ctx)
+        assert before(platform="cli", user_message="hello") is None
+        store.set("share_knowledge_to_default", True)
+        assert "reviewed" in before(platform="cli", user_message="hello")["context"]
+
+
+def test_actual_tools_idea_lifecycle(home):
+    ctx = SimpleNamespace(session_source=lambda: "cli", session_surface=lambda: "cli", fork_origin=lambda: "",
+                          in_delegated_child=lambda **kw: False, turn_origin=lambda: None, current_cron_execution=lambda: None)
+    handler = integration.tool_handler(ctx, "proactive_manage")
+
+    def manage(action, **args):
+        return json.loads(handler(dict(action=action, **args)))
+    first = manage("add_idea", text="original", tags=["X"])["ideas"][0]
+    edited = manage("update_idea", idea_id=first["id"], text="edited")["idea"]
+    assert edited == {**first, "text": "edited"}
+    assert "error" in manage("update_idea", idea_id=first["id"])
+    other = manage("add_idea", text="duplicate")["id"]
+    assert "error" in manage("update_idea", idea_id=other, text="edited")
+    assert manage("delete_idea", idea_id=other)["deleted"]
+    promoted = manage("promote_idea", idea_id=first["id"], is_user_responsibility=True)["item_id"]
+    manage("source", name="hermes-releases", enabled=False)
+    manage("budget", cycle_tokens=40000, reserve_tokens=5000, run_tokens=9000)
+    state = json.loads(integration.tool_handler(ctx, "proactive_status")({}))
+    assert not state["ideas"] and state["responsibilities"][0]["id"] == promoted
+    assert state["budget"]["run_tokens"] == 9000 and not state["sources"]["hermes-releases"]["enabled"]
+
+
+def test_pressure_history_and_forecast(tmp_path):
+    with Store(tmp_path) as store:
+        engine = Engine(store, Policy(refractory_seconds=120), now=0)
+        engine.chat("a", now=1)
+        engine.ingest("hacker-news", [], now=2)
+        assert engine.tick(3, draw=1) is None
+        item = store.create_item("due", deadline=85, is_user_responsibility=True, now=0)
+        engine.schedule(150, "review", item, now=1)
+        engine.db.execute("UPDATE motives SET tonic=100 WHERE name='curiosity'")
+        run = engine.tick(5)
+        engine.finish(run.id, {"curiosity": "satisfied"}, now=6)
+        points = engine.pressure_history(48, now=7)["series"]
+        assert [p["at"] for p in points] == [1, 5, 6]
+        assert points[1]["wake"] and points[1]["max_pressure"] == 100
+        assert points[2]["members"]["curiosity"]["total"] == 0
+        state = control.state(store, engine, now=7)
+        assert state["schedule"] == dict(tick_seconds=60, last_tick_at=5, next_heartbeat_at=65,
+            last_wake_at=5, refractory_until=125, next_timer_at=150, next_deadline_at=85,
+            last_report_at=None, next_report_at=DAY, estimated_next_run_at=125, estimated_next_reason="deadline")
+        store.control("pause_item", item, now=8)
+        assert not control.state(store, engine, now=9)["timers"]
+        store.control("pause", now=10)
+        assert control.state(store, engine, now=10)["schedule"]["estimated_next_run_at"] is None
+        with store.transaction():
+            for at in range(2001):
+                engine.record_pressure(8 * DAY + at, force=True)
+        minimum, total = engine.db.execute("SELECT min(at),count(*) FROM pressure_history").fetchone()
+        assert (minimum, total) == (8 * DAY + 1, 2000)
+
+
+@pytest.fixture
+def api(home):
+    path = Path(setup.__file__).parent / "dashboard/plugin_api.py"
+    spec = importlib.util.spec_from_file_location("hermes_dashboard_plugin_proactive_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    app = FastAPI()
+    app.include_router(module.router, prefix="/api/plugins/proactive-agent")
+    with TestClient(app, base_url="http://testserver/api/plugins/proactive-agent/") as client:
+        yield client
+
+
+def test_dashboard_endpoints_are_shared_and_atomic(api, home, monkeypatch):
+    assert not api.get("state").json()["setup"]["initialized"]
+    assert api.post("control", json={"action": "tick"}).status_code == 409
+    provision(home, "--yes", "--no-hacker-news", "--no-hermes-releases")
+    result = api.put("config", json={"policy": {"max_messages": 4}, "sync": {"sync_default_memory": False},
+                                    "sources": {"hermes-releases": True}, "tick_seconds": 9,
+                                    "delivery": {"dry_run": False}}).json()
+    assert result == {"ok": True}
+    assert api.put("config", json={"tick_seconds": 2, "sources": {"unknown": True}}).status_code == 400
+    state = api.get("state").json()
+    assert state["schedule"]["tick_seconds"] == 9 and state["policy"]["max_messages"] == 4
+    assert state["delivery"]["available_targets"] == ["telegram:123:42"]
+    assert not state["setup"]["sync_default_memory"] and not state["delivery"]["dry_run"]
+    assert isinstance(api.put("config", json={"extra": True}).json()["detail"], str)
+    assert api.put("config", json={"policy": {"timezone": "Unknown/City"}}).status_code == 400
+    assert api.put("config", json={"delivery": {"delivery_target": "telegram:999"}}).status_code == 400
+    assert api.get("items/77/note").status_code == 404
+    first = api.post("ideas", json={"text": "Test", "tags": ["topic"]}).json()["id"]
+    url = f"ideas/{first}"
+    assert api.patch(url, json={}).status_code == 400
+    assert api.patch(url, json={"tags": []}).json()["idea"]["tags"] == []
+    assert api.patch(url, json={"text": "New"}).json()["id"] == first
+    item = api.post(url + "/promote", json={}).json()["item_id"]
+    assert api.patch(url, json={"text": "Missing"}).status_code == 404
+    other = api.post("ideas", json={"text": "Delete"}).json()["id"]
+    assert api.delete(f"ideas/{other}").json() == {"deleted": True, "id": other}
+    assert api.post(f"items/{item}/action", json={"action": "cancel"}).json()["applied"] == "cancel"
+    item = api.post("items", json={"title": "Assigned", "deadline": 2, "tags": ["x"]}).json()["id"]
+    assert api.get(f"items/{item}/note").json()["note"].startswith("# Assigned")
+    for action in ("pause_item", "resume_item", "complete"):
+        assert api.post(f"items/{item}/action", json={"action": action}).json() == {"applied": action}
+    assert api.post(f"items/{item}/action", json={"action": "complete"}).status_code == 400
+    for action in ("pause", "stop", "resume"):
+        assert api.post("control", json={"action": action}).json()["applied"] == action
+    with integration.user_store(None) as store, gateway_loop.scheduler_lock(store.data_dir, "gateway"):
+        assert api.post("control", json={"action": "tick"}).json()["result"] == {"queued": True}
+        assert (store.data_dir / "tick.request").is_file()
+        Engine(store).chat("news")
+    assert len(api.get("pressure-history?hours=48").json()["series"]) == 1
+    assert isinstance(api.get("pressure-history?hours=0").json()["detail"], str)
+    monkeypatch.setenv("HERMES_HOME", str(home / "profiles/unrelated"))
+    assert api.get("state").status_code == 403
+
+
+def test_gateway_bridge_restart_and_unload(home, monkeypatch):
+    provision(home, "--yes")
+    directory = home / "plugin-data/proactive-agent"
+    # Simulate a killed container with an abandoned scheduler inode and an unfinished run.
+    command = ["import fcntl,os,sys", "f=open(sys.argv[1],'w')", "fcntl.flock(f,fcntl.LOCK_EX)",
+               "f.write('gateway')", "f.flush()", "os._exit(0)"]
+    subprocess.run([sys.executable, "-c", ";".join(command), str(directory / "scheduler.lock")], check=True)
+    with Store(directory) as store:
+        engine = Engine(store)
+        engine.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+        abandoned = engine.tick()
+        assert not gateway_loop.gateway_active(store)
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        called = asyncio.Event()
+        release = threading.Event()
+        def heartbeat(ctx, store, stopping):
+            assert not Engine(store).snapshot()["running"]
+            loop.call_soon_threadsafe(called.set)
+            release.wait(timeout=5)
+
+        monkeypatch.setattr(runner, "heartbeat", heartbeat)
+        tasks, callbacks = [], []
+        def spawn(coro, **kw):
+            task = loop.create_task(coro, **kw)
+            tasks.append(task)
+            return task
+        ctx = SimpleNamespace(spawn_task=spawn, on_unload=callbacks.append)
+        gateway_loop.register(ctx)
+        path = home / "hooks/proactive-agent-autostart/handler.py"
+        spec = importlib.util.spec_from_file_location("proactive_lifecycle_test", path)
+        hook = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, hook)
+        spec.loader.exec_module(hook)
+        try:
+            await hook.handle("gateway:startup", {})
+            await hook.handle("gateway:startup", {})
+            await asyncio.wait_for(called.wait(), 5)
+            assert len(tasks) == 1
+            with Store(directory) as store:
+                assert gateway_loop.gateway_active(store)
+                with gateway_loop.scheduler_lock(directory, "cli") as acquired:
+                    assert not acquired
+            callbacks[0]()
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await hook.handle("gateway:startup", {})
+            assert len(tasks) == 1
+        finally:
+            release.set()
+            sys.modules.pop("proactive_agent_started_gateway", None)
+        with Store(directory) as store:
+            assert not gateway_loop.gateway_active(store)
+            assert store.db.execute("SELECT ended FROM runs WHERE id=?", (abandoned.id,)).fetchone()[0]
+    asyncio.run(exercise())
