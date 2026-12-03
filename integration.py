@@ -7,7 +7,7 @@ from .engine import Engine
 from .store import Store
 
 
-LOCAL = {"local", "cli", "tui", "desktop", "acp"}
+LOCAL = {"local", "cli", "tui", "desktop", "acp", "web", "gui", "dashboard"}
 
 
 def search_result_hook(ctx):
@@ -25,10 +25,14 @@ def search_result_hook(ctx):
     return transform
 
 
+def shared_store():
+    return Store(setup.root_home() / "plugin-data" / setup.PLUGIN)
+
+
 def user_store(ctx):
     if setup.profile() != "default":
         raise ValueError("请在 default 中执行控制命令")
-    return Store(setup.root_home() / "plugin-data" / setup.PLUGIN)
+    return shared_store()
 
 
 def worker_store(ctx):
@@ -91,10 +95,13 @@ def _human(ctx):
 
 def tool_handler(ctx, name):
     def handler(args, **kwargs):
+        from . import hooks
         try:
-            with user_store(ctx) as store:
-                if not _human(ctx) or not _authorized(store, ctx.session_surface()):
-                    raise ValueError("仅供 default 的用户会话使用")
+            with shared_store() as store:
+                if (setup.profile() == setup.WORKER
+                        and hooks.bound_run(ctx, store, session_id=kwargs.get("session_id", ""),
+                                            task_id=kwargs.get("task_id", ""))):
+                    raise ValueError("自主研究运行中不可修改自身控制面")
                 engine = Engine(store, control.policy(store))
                 if name == "proactive_manage" and args.get("action") not in control.ACTIONS:
                     raise ValueError("unsupported user management action")
@@ -109,9 +116,7 @@ def tool_handler(ctx, name):
 def command_handler(ctx):
     def command(raw_args, *, platform="", source=None, **kwargs):
         try:
-            with user_store(ctx) as store:
-                if not _authorized(store, platform, source):
-                    raise ValueError("此会话没有绑定到主动研究控制面")
+            with shared_store() as store:
                 return control.slash(store, Engine(store, control.policy(store)), raw_args)
         except ValueError as exc:
             return str(exc)

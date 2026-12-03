@@ -130,6 +130,42 @@ def test_actual_tools_idea_lifecycle(home):
     assert state["budget"]["run_tokens"] == 9000 and not state["sources"]["hermes-releases"]["enabled"]
 
 
+def test_tools_and_slash_accessible_to_any_bot_or_surface(home, monkeypatch):
+    provision(home, "--yes")
+    bot_ctx = SimpleNamespace(
+        session_source=lambda: "feishu",
+        session_surface=lambda: "feishu",
+        fork_origin=lambda: "subagent",
+        in_delegated_child=lambda **kw: True,
+        turn_origin=lambda: "cron",
+        current_cron_execution=lambda: "job-1",
+    )
+    status_fn = integration.tool_handler(bot_ctx, "proactive_status")
+    manage_fn = integration.tool_handler(bot_ctx, "proactive_manage")
+    slash_fn = integration.command_handler(bot_ctx)
+
+    # Accessible from any bot / delegated child / cron / unbound chat on default
+    assert "pressure" in json.loads(status_fn({}))
+    idea_id = json.loads(manage_fn({"action": "add_idea", "text": "from feishu bot"}))["id"]
+    assert idea_id > 0
+    assert json.loads(slash_fn("status", platform="napcat", source={"chat_id": "group-1", "chat_type": "group"}))["ideas"]
+
+    # Accessible from another non-worker bot profile too
+    other_profile = home / "profiles" / "ops-bot"
+    other_profile.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(other_profile))
+    assert json.loads(status_fn({}))["ideas"][0]["id"] == idea_id
+    assert json.loads(manage_fn({"action": "delete_idea", "idea_id": idea_id}))["deleted"]
+
+    # Still blocked inside an admitted proactive autonomous worker session
+    monkeypatch.setenv("HERMES_HOME", str(home / "profiles" / "proactive"))
+    with integration.shared_store() as store:
+        engine = Engine(store, control.policy(store))
+        run = engine.tick(force=True)
+        store.db.execute("INSERT INTO run_sessions VALUES(?,?,?)", (run.id, "auto-session", None))
+    assert "error" in json.loads(manage_fn({"action": "pause"}, session_id="auto-session"))
+
+
 def test_default_budget_and_force_wake(home, api, monkeypatch):
     default_policy = Policy()
     assert (default_policy.cycle_tokens, default_policy.run_tokens, default_policy.reserve_tokens) == (500000, 120000, 30000)

@@ -10,7 +10,7 @@ def register(ctx):
         ctx.register_tool(
             name=schema["name"], toolset="proactive", schema=schema,
             handler=integration.tool_handler(ctx, schema["name"]),
-            check_fn=lambda: setup.profile() == "default",
+            check_fn=lambda: setup.profile() != setup.WORKER,
         )
     ctx.register_tool(
         name="proactive_work", toolset="proactive_worker", schema=WORK_SCHEMA,
