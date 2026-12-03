@@ -23,9 +23,9 @@ MOTIVES = ("curiosity", "care")
 
 @dataclass(frozen=True)
 class Policy:
-    cycle_tokens: int = 100000
-    run_tokens: int = 35000
-    reserve_tokens: int = 8000
+    cycle_tokens: int = 500000
+    run_tokens: int = 120000
+    reserve_tokens: int = 30000
     refractory_seconds: int = 2 * HOUR
     quiet_start: int = 22
     quiet_end: int = 8
@@ -542,15 +542,15 @@ class Engine:
                                        "pressure": pressure, "limit": limit}, now)
         return run
 
-    def tick(self, now=None, housekeeping_due=False, draw=None):
+    def tick(self, now=None, housekeeping_due=False, draw=None, *, force=False):
         now = timestamp(now)
         with self.store.transaction():
             self.store.set("last_heartbeat_at", now)
-            run = self._tick(now, housekeeping_due, draw)
+            run = self._tick(now, housekeeping_due, draw, force=force)
             self.record_pressure(now, wake=run is not None)
             return run
 
-    def _tick(self, now, housekeeping_due, draw):
+    def _tick(self, now, housekeeping_due, draw, *, force=False):
         now = timestamp(now)
         with self.store.transaction():
             if self.store.get("paused", False):
@@ -571,7 +571,7 @@ class Engine:
             period_due = cycle > self.store.get("maintenance_cycle")
             last_housekeeping = self.store.get("last_housekeeping")
             notes_due = housekeeping_due and (last_housekeeping is None or now - last_housekeeping >= self.policy.refractory_seconds)
-            if period_due or notes_due:
+            if not force and (period_due or notes_due):
                 limit = self._allowance("housekeeping", now)
                 if limit:
                     self.store.set("maintenance_cycle", cycle)
@@ -590,10 +590,11 @@ class Engine:
                          and r["deadline"] > max(resumed, last if last is not None else self.store.get("origin") - 1)]
             cooling = last is not None and now - last < self.policy.refractory_seconds
             anchor = last if last is not None else self.store.get("origin")
-            if self.policy.mode == "heartbeat" and now - anchor < self.policy.refractory_seconds:
-                return None
-            if cooling and not deadlines:
-                return None
+            if not force:
+                if self.policy.mode == "heartbeat" and now - anchor < self.policy.refractory_seconds:
+                    return None
+                if cooling and not deadlines:
+                    return None
             reasons = [f"deadline:{key}" for key in deadlines]
             targets = list(deadlines)
             due = self.db.execute("SELECT * FROM timers WHERE at_time<=? ORDER BY at_time,id", (now,)).fetchall()
@@ -609,17 +610,22 @@ class Engine:
                 reasons.append(f"rss:{feed['name']}")
             scores = {key: r["total"] for key, r in self._pressure().items()}
             ordered = sorted(scores, key=scores.get, reverse=True)
-            if self.policy.mode == "heartbeat":
-                fires = True
-                pressure_reason = "heartbeat"
-            else:
-                probability = hazard(scores.values(), dt)
-                fires = probability == 1 or (probability > 0 and (random.random() if draw is None else draw) < probability)
-                pressure_reason = "pressure"
-            if fires:
-                reasons.append(pressure_reason)
+            if force:
+                reasons.append("manual_debug")
                 if ordered:
                     targets.append(ordered[0])
+            else:
+                if self.policy.mode == "heartbeat":
+                    fires = True
+                    pressure_reason = "heartbeat"
+                else:
+                    probability = hazard(scores.values(), dt)
+                    fires = probability == 1 or (probability > 0 and (random.random() if draw is None else draw) < probability)
+                    pressure_reason = "pressure"
+                if fires:
+                    reasons.append(pressure_reason)
+                    if ordered:
+                        targets.append(ordered[0])
             if not reasons:
                 return None
             if not targets and ordered:

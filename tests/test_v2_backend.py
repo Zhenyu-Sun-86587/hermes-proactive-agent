@@ -117,11 +117,90 @@ def test_actual_tools_idea_lifecycle(home):
     assert "error" in manage("update_idea", idea_id=other, text="edited")
     assert manage("delete_idea", idea_id=other)["deleted"]
     promoted = manage("promote_idea", idea_id=first["id"], is_user_responsibility=True)["item_id"]
+    note = manage("note", item_id=promoted)
+    assert note["id"] == promoted and note["title"] == "edited" and "# edited" in note["note"]
+    assert "error" in manage("note")
+    assert "note" in control.ACTIONS and "wake_now" in control.ACTIONS
+    assert "压力" in control.STATUS_SCHEMA["description"] and "Ideas" in control.STATUS_SCHEMA["description"]
+    assert "note" in control.MANAGE_SCHEMA["description"] and "wake_now" in control.MANAGE_SCHEMA["description"]
     manage("source", name="hermes-releases", enabled=False)
     manage("budget", cycle_tokens=40000, reserve_tokens=5000, run_tokens=9000)
     state = json.loads(integration.tool_handler(ctx, "proactive_status")({}))
     assert not state["ideas"] and state["responsibilities"][0]["id"] == promoted
     assert state["budget"]["run_tokens"] == 9000 and not state["sources"]["hermes-releases"]["enabled"]
+
+
+def test_default_budget_and_force_wake(home, api, monkeypatch):
+    default_policy = Policy()
+    assert (default_policy.cycle_tokens, default_policy.run_tokens, default_policy.reserve_tokens) == (500000, 120000, 30000)
+
+    # Engine.tick(force=True) bypasses refractory, probability threshold, and housekeeping preemption,
+    # while still respecting pause, active run lock, and exhausted foreground budget.
+    with Store(home / "force-test") as store:
+        engine = Engine(store, Policy(refractory_seconds=3600), now=0)
+        assert engine.tick(10, draw=1) is None
+        run = engine.tick(10, housekeeping_due=True, draw=1, force=True)
+        assert run is not None and run.track == "foreground" and "manual_debug" in run.reasons
+        assert engine.tick(11, force=True) is None  # Respects active single-flight run
+        engine.finish(run.id, {t: "satisfied" for t in run.targets}, now=12)
+        # Immediately within refractory window (12 < 3610): normal tick stays idle, force wakes again.
+        assert engine.tick(20, draw=1) is None
+        second = engine.tick(20, draw=1, force=True)
+        assert second is not None and second.track == "foreground" and "manual_debug" in second.reasons
+        engine.finish(second.id, {t: "satisfied" for t in second.targets}, now=21)
+        store.control("pause", now=22)
+        assert engine.tick(25, force=True) is None  # Respects paused state
+        store.control("resume", now=26)
+        engine.policy = Policy(cycle_tokens=100, run_tokens=100, reserve_tokens=100)
+        assert engine.tick(27, force=True) is None  # Respects zero foreground allowance
+
+    # REST POST /control {"action": "wake_now"} & default tool wake_now
+    assert api.post("control", json={"action": "wake_now"}).status_code == 409
+    provision(home, "--yes")
+    api.post("control", json={"action": "pause"})
+    assert api.post("control", json={"action": "wake_now"}).status_code == 409
+    api.post("control", json={"action": "resume"})
+
+    ctx = SimpleNamespace(session_source=lambda: "cli", session_surface=lambda: "cli", fork_origin=lambda: "",
+                          in_delegated_child=lambda **kw: False, turn_origin=lambda: None, current_cron_execution=lambda: None)
+    tool_manage = integration.tool_handler(ctx, "proactive_manage")
+    assert "error" in json.loads(tool_manage({"action": "wake_now"}))  # Gateway offline
+
+    async def exercise_gateway_wake():
+        loop = asyncio.get_running_loop()
+        forced = asyncio.Event()
+        calls = []
+
+        def fake_heartbeat(ctx_, store_, stopping_, *, force=False):
+            calls.append(force)
+            if force:
+                loop.call_soon_threadsafe(forced.set)
+
+        monkeypatch.setattr(runner, "heartbeat", fake_heartbeat)
+        tasks, callbacks = [], []
+        gateway_loop.register(SimpleNamespace(
+            spawn_task=lambda coro, **kw: tasks.append(loop.create_task(coro, **kw)) or tasks[-1],
+            on_unload=callbacks.append,
+        ))
+        monkeypatch.setitem(sys.modules, gateway_loop.STARTED_GATEWAY, SimpleNamespace(loop=loop))
+        try:
+            sys.modules[gateway_loop.BRIDGE].start()
+            # Wait briefly for gateway lock acquisition, then trigger wake_now via REST.
+            for _ in range(50):
+                if (await asyncio.to_thread(api.get, "state")).json()["runtime"]["gateway_loop_active"]:
+                    break
+                await asyncio.sleep(0.05)
+            resp = await asyncio.to_thread(api.post, "control", json={"action": "wake_now"})
+            assert resp.status_code == 200 and resp.json() == {"applied": "wake_now", "result": {"queued": True}}
+            await asyncio.wait_for(forced.wait(), timeout=5)
+            assert True in calls
+            tool_resp = await asyncio.to_thread(tool_manage, {"action": "wake_now"})
+            assert json.loads(tool_resp) == {"queued": True}
+        finally:
+            callbacks[0]()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(exercise_gateway_wake())
 
 
 def test_pressure_history_and_forecast(tmp_path):

@@ -27,12 +27,12 @@ STATE = {
         "next_heartbeat_at": 1800000030, "refractory_until": 1800000999, "next_timer_at": None, "next_report_at": 1800010000,
     },
     "budget": {
-        "spent": 12400, "cycle_tokens": 100000, "run_tokens": 35000, "reserve_tokens": 8000,
-        "reserved_for_housekeeping": 8000, "pacing": 1,
+        "spent": 12400, "cycle_tokens": 500000, "run_tokens": 120000, "reserve_tokens": 30000,
+        "reserved_for_housekeeping": 30000, "pacing": 1,
     },
     "policy": {
         "timezone": "Asia/Shanghai", "quiet_start": 22, "quiet_end": 8, "max_messages": 3, "mode": "pressure",
-        "refractory_seconds": 7200, "cycle_tokens": 100000, "run_tokens": 35000, "reserve_tokens": 8000,
+        "refractory_seconds": 7200, "cycle_tokens": 500000, "run_tokens": 120000, "reserve_tokens": 30000,
     },
     "pressure": {
         "curiosity": {"label": "好奇探索", "kind": "motive", "tonic": 15, "phasic": 5, "total": 20, "backoff": 0.5},
@@ -94,6 +94,7 @@ async function rest(path, options = {}) {
   }
   if (path.startsWith('/pressure-history?hours=')) return path.endsWith('=12') ? { labels: {}, series: [] } : history;
   if (path === '/items/1/note') return { id: 1, note: '- [finding] 已复核\n- [blocker] 等待数据' };
+  if (path === '/control' && options.body?.action === 'stop') state.runtime.running_run_id = null;
   assert.notEqual(method, 'GET', path);
   return { ok: true };
 }
@@ -252,7 +253,7 @@ async function main() {
   includes('deepseek / deepseek-flash');
   includes('唯一专属 proactive 智能体');
   assert.ok(!visibleCopy().includes('立即评估'));
-  assert.ok(!visibleCopy().includes('100,000'));
+  assert.ok(!visibleCopy().includes('500,000'));
   assert.equal(calls.filter(c => c.path.startsWith('/pressure-history')).length, 0);
   assert.equal(nodes('input').filter(n => n.props.name === 'model').length, 0);
   const start = '一键初始化主动调度';
@@ -261,7 +262,7 @@ async function main() {
     sync: { sync_default_memory: true, sync_default_conversation: false, share_knowledge_to_default: true },
     delivery: { delivery_target: state.delivery.delivery_target, dry_run: true },
     policy: { timezone: 'America/New_York', quiet_start: 22, quiet_end: 8, max_messages: 3,
-      cycle_tokens: 100000, run_tokens: 35000, reserve_tokens: 8000 }, sources: { 'hermes-releases': true }
+      cycle_tokens: 500000, run_tokens: 120000, reserve_tokens: 30000 }, sources: { 'hermes-releases': true }
   };
   await fillForm(start);
   sent('/setup', 'POST', expected);
@@ -281,7 +282,7 @@ async function main() {
   assert.equal(nodes('nav').length, 1);
   assert.equal(nodes('button').filter(n => n.props['aria-current'] === 'page')[0].children[0], '概览与压力');
   includes('Gateway 心跳活跃');
-  includes('12,400 / 100,000');
+  includes('12,400 / 500,000');
   includes('run-41');
   if (mode === 'desktop') assert.match(nodes('main')[0].props.className, /h-full overflow-y-auto/);
   assert.equal(nodes('circle').length, 1);
@@ -299,6 +300,12 @@ async function main() {
   }
   await click('立即评估');
   sent('/control', 'POST', { action: 'tick' });
+  assert.equal(nodes('button').find(n => content(n) === '调试触发一次').props.disabled, true);
+  await click('停止当前运行');
+  sent('/control', 'POST', { action: 'stop' });
+  assert.equal(nodes('button').find(n => content(n) === '调试触发一次').props.disabled, false);
+  await click('调试触发一次');
+  sent('/control', 'POST', { action: 'wake_now' });
   await click('灵感看板');
   includes('研究发布记录');
   assert.equal(nodes('textarea').length, 0);

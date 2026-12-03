@@ -90,7 +90,7 @@ class ItemAction(Body):
 
 
 class SchedulerAction(Body):
-    action: Literal["pause", "resume", "stop", "tick"]
+    action: Literal["pause", "resume", "stop", "tick", "wake_now"]
 
 
 class SetupPolicy(TypedDict, total=False):
@@ -215,13 +215,26 @@ def item_action(item_id: int, body: ItemAction):
 
 @router.post("/control")
 def scheduler(body: SchedulerAction):
-    if body.action != "tick":
+    if body.action not in ("tick", "wake_now"):
         result = manage(body.action)
     else:
-        with opened() as (store, _):
+        with opened() as (store, engine):
             if not store.get("initialized"):
                 raise HTTPException(409, "请先在面板中点击「一键初始化主动调度」")
-            if gateway_loop.request_tick(store):
+            if body.action == "wake_now":
+                try:
+                    control.check_wake_ready(store, engine)
+                except ValueError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                if gateway_loop.request_wake(store):
+                    result = {"queued": True}
+                else:
+                    cmd = hermes_command(["-p", setup.WORKER, "proactive", "wake-now"])
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                    if proc.returncode:
+                        raise HTTPException(409, "调试触发失败，请查看最近运行与事件")
+                    result = json.loads(proc.stdout)
+            elif gateway_loop.request_tick(store):
                 result = {"queued": True}
             else:
                 cmd = hermes_command(["-p", setup.WORKER, "proactive", "tick"])

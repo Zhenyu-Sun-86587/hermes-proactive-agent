@@ -161,6 +161,7 @@ def setup_cli(parser):
     setup.add_options(actions.add_parser("setup", help="设置专属 proactive Profile"), wizard=True)
     setup.add_options(actions.add_parser("configure", help="更新调度、同步、渠道和预算设置"))
     actions.add_parser("tick", help="执行一次心跳")
+    actions.add_parser("wake-now", help="调试：立即强制触发一次主动研究")
     actions.add_parser("run", help="运行独立调度器")
     actions.add_parser("execute-run", help="执行已获准的内务任务")
 
@@ -171,9 +172,9 @@ def cli(ctx, args):
         with worker_store(ctx) as store:
             runner.execute(ctx, store, store.data_dir.parents[1])
         return
-    if args.action in ("tick", "run"):
+    if args.action in ("tick", "run", "wake-now"):
         with scheduler_store() as store:
-            runner.run_loop(ctx, store, once=args.action == "tick")
+            runner.run_loop(ctx, store, once=args.action != "run", force=args.action == "wake-now")
         return
     read_only = args.action in ("status", "note") and setup.profile() == setup.WORKER
     with (worker_store(ctx) if read_only else user_store(ctx)) as store:

@@ -50,6 +50,13 @@ def request_tick(store):
     return False
 
 
+def request_wake(store):
+    if gateway_active(store):
+        (store.data_dir / "wake.request").touch()
+        return True
+    return False
+
+
 def start_if_online(store):
     """Called by the synchronous REST handler after setup has committed."""
     if gateway_active(store):
@@ -95,14 +102,17 @@ class Lifecycle:
         if not self.task.done() and not self.task.cancelling():
             self.task.cancel()
 
-    def step(self, directory, recovering):
+    def step(self, directory, recovering, force=False):
         from .runner import heartbeat
         with Store(directory) as store:
             if not store.get("initialized") or store.get("worker_profile") != setup.WORKER:
                 raise ValueError("请运行 hermes proactive setup")
             if recovering:
                 Engine(store, control.policy(store)).restart(tick_seconds=store.get("tick_seconds", 60))
-            heartbeat(self.ctx, store, self.stopping)
+            if force:
+                heartbeat(self.ctx, store, self.stopping, force=True)
+            else:
+                heartbeat(self.ctx, store, self.stopping)
             return store.get("last_heartbeat_at", time()) + store.get("tick_seconds", 60)
 
     async def run(self, directory):
@@ -114,12 +124,18 @@ class Lifecycle:
             await asyncio.sleep(1)
 
     async def serve(self, directory):
-        request = directory / "tick.request"
+        tick_request = directory / "tick.request"
+        wake_request = directory / "wake.request"
         recovering = True
         loop = asyncio.get_running_loop()
         while not self.stopping.is_set():
-            request.unlink(missing_ok=True)
-            step = asyncio.create_task(asyncio.to_thread(self.step, directory, recovering))
+            try:
+                wake_request.unlink()
+                force = True
+            except FileNotFoundError:
+                force = False
+            tick_request.unlink(missing_ok=True)
+            step = asyncio.create_task(asyncio.to_thread(self.step, directory, recovering, force))
             try:
                 next_tick = await asyncio.shield(step)
             except asyncio.CancelledError:
@@ -128,7 +144,7 @@ class Lifecycle:
                 raise
             recovering = False
             due = loop.time() + max(0, next_tick - time())
-            while loop.time() < due and not request.exists():
+            while loop.time() < due and not tick_request.exists() and not wake_request.exists():
                 await asyncio.sleep(min(1, due - loop.time()))
 
 

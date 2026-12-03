@@ -19,7 +19,7 @@ hermes proactive setup --yes --timezone Asia/Shanghai
 hermes gateway
 ```
 
-默认 24 小时预算为 100,000 Token，单轮最多 35,000，预留 8,000 给内务。默认勿扰时段为 UTC 22 点至次日 8 点，24 小时最多推送 3 条。以上命令将时区设为上海。
+默认 24 小时预算为 500,000 Token，单轮最多 120,000，预留 30,000 给内务（按日常 Hermes 会话消耗校准）。默认勿扰时段为 UTC 22 点至次日 8 点，24 小时最多推送 3 条。以上命令将时区设为上海。
 
 使用 Hermes 默认的进程内插件模式。将整个 `$HERMES_HOME` 挂载为持久卷。共享 SQLite、摘要和锁保存在 `plugin-data/proactive-agent/`，会话保存在 `profiles/proactive/`。Docker 重启后内核释放旧锁，Gateway 从现有账本恢复。正常运行只需一个 Gateway 进程。
 
@@ -39,7 +39,8 @@ hermes gateway
 /proactive_agent complete 1
 /proactive_agent cancel 2
 /proactive_agent source hacker-news off
-/proactive_agent budget 100000 35000 8000
+/proactive_agent budget 500000 120000 30000
+/proactive_agent wake_now
 ```
 
 `stop` 立即中止本轮，下一次心跳照常评估。`pause` 中止在途任务并暂停后续研究、RSS 和汇报，`resume` 恢复。勿扰时段允许静默研究。实发成功后才记录投递回执和汇报进度。
@@ -59,7 +60,7 @@ hermes -p proactive proactive note 1
 
 ## 调试与验证
 
-`hermes proactive tick` 请求单次心跳，Gateway 在线时由持锁协程处理。`hermes proactive run` 在没有 Gateway 调度器时运行独立调度。前台唤醒通过 `hermes -p proactive chat` 建立新会话，内务使用该 Profile 的辅助模型。原生逐次请求的预算约束要求模型经过 Hermes 的工具循环。
+`hermes proactive tick` 请求单次心跳，Gateway 在线时由持锁协程处理。`hermes proactive wake-now`（以及面板工具栏中的 **「调试触发一次」** 按钮）用于调试，会跳过不应期与压力概率阈值，立即强制触发一次前台主动研究（仍受暂停状态、单飞锁与 Token 预算约束）。`hermes proactive run` 在没有 Gateway 调度器时运行独立调度。前台唤醒通过 `hermes -p proactive chat` 建立新会话，内务使用该 Profile 的辅助模型。原生逐次请求的预算约束要求模型经过 Hermes 的工具循环。
 
 从包含插件目录的工作区运行下列命令。集成测试在临时 Hermes 数据卷上使用回环模型与消息服务。
 

@@ -30,7 +30,7 @@
     area('pa-heading', h('h2', null, title), right), ...children);
   const metric = (label, value) => area('pa-metric', muted(label), h('strong', null, value));
   const reasonText = {
-    refractory_cooldown: '等待不应期结束', pressure: '压力触发', heartbeat: '周期心跳',
+    refractory_cooldown: '等待不应期结束', pressure: '压力触发', heartbeat: '周期心跳', manual_debug: '手动调试触发',
     timer: '预约触发', deadline: '事项截止', period_report: '周期汇报', running: '已有运行正在执行', paused: '调度已暂停', quiet_hours: '勿扰时段'
   };
 
@@ -103,7 +103,12 @@
         h('button', { type: 'button', key: id, 'aria-current': workspace === id ? 'page' : undefined,
           onClick: () => setWorkspace(id) }, label, counts[id] != null && h('span', { className: 'pa-count' }, counts[id])))),
       area('pa-tools', action(runtime.paused ? '恢复' : '暂停', runtime.paused ? 'resume' : 'pause'),
-        action('立即评估', 'tick', { className: 'pa-primary' }), button('刷新', refresh, { disabled: busy }),
+        action('立即评估', 'tick', { className: 'pa-primary' }),
+        action('调试触发一次', 'wake_now', {
+          disabled: busy || runtime.paused || !!runtime.running_run_id,
+          title: '调试用：跳过不应期与压力阈值，立即强制触发一次前台主动研究'
+        }),
+        button('刷新', refresh, { disabled: busy }),
         action('停止当前运行', 'stop', { disabled: busy || !runtime.running_run_id })));
   }
 

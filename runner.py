@@ -144,7 +144,7 @@ def _execute_admitted(ctx, store, engine, run, stopping=None):
     return result
 
 
-def heartbeat(ctx, store, stopping=None):
+def heartbeat(ctx, store, stopping=None, *, force=False):
     engine = Engine(store, control.policy(store))
     if not store.get("paused"):
         rss.poll(engine)
@@ -153,25 +153,28 @@ def heartbeat(ctx, store, stopping=None):
     with store.transaction():
         # RSS is polled outside the lock. Apply any policy change committed during I/O.
         engine.policy = control.policy(store)
-        run = engine.tick(housekeeping_due=tracks.housekeeping_due(store))
+        run = engine.tick(housekeeping_due=tracks.housekeeping_due(store), force=force)
     if not run:
-        return {"wake": False, "paused": store.get("paused")}
+        result = {"wake": False, "paused": store.get("paused")}
+        if force:
+            result["reason"] = "paused" if store.get("paused") else "running" if engine._running() else "budget"
+        return result
     with ownership.hold(store, run.id):
         return _execute_admitted(ctx, store, engine, run, stopping)
 
 
-def run_loop(ctx, store, *, once):
-    from .gateway_loop import request_tick, scheduler_lock
+def run_loop(ctx, store, *, once, force=False):
+    from .gateway_loop import request_tick, request_wake, scheduler_lock
 
     with scheduler_lock(store.data_dir, "cli") as acquired:
         if not acquired:
-            if once and request_tick(store):
+            if once and (request_wake(store) if force else request_tick(store)):
                 print(control.json_text({"queued": True}))
                 return
             raise ValueError("另一个调度器正在运行")
         Engine(store, control.policy(store)).restart(tick_seconds=store.get("tick_seconds", 60))
         while True:
-            result = heartbeat(ctx, store)
+            result = heartbeat(ctx, store, force=force) if force else heartbeat(ctx, store)
             print(control.json_text(result), flush=True)
             if once:
                 if result.get("exit"):

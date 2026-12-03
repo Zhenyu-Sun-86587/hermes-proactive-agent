@@ -17,11 +17,20 @@ def _schema(name, description, properties, required=()):
         "additionalProperties": False}}
 
 
-STATUS_SCHEMA = _schema("proactive_status", "查看主动研究压力、预算和未结责任。", {})
-ACTIONS = ("assign", "stop", "pause", "resume", "pause_item", "resume_item", "cancel", "complete",
-           "add_idea", "delete_idea", "update_idea", "promote_idea", "source", "budget")
+STATUS_SCHEMA = _schema(
+    "proactive_status",
+    "查看主动研究系统完整状态：各成员压力值、预计下次运行时间、Token 预算与配速、推送渠道、活跃事项、用户责任、Ideas 灵感看板、RSS 源与最近运行记录。",
+    {},
+)
+ACTIONS = (
+    "assign", "note", "wake_now", "stop", "pause", "resume",
+    "pause_item", "resume_item", "cancel", "complete",
+    "add_idea", "delete_idea", "update_idea", "promote_idea",
+    "source", "budget",
+)
 MANAGE_SCHEMA = _schema(
-    "proactive_manage", "仅在当前用户明确要求时交办、暂停或取消事项。闲聊不是委托。",
+    "proactive_manage",
+    "仅在当前用户明确要求时操作主动研究系统：交办/暂停/恢复/完成/取消事项、读取事项研究笔记(note)、管理 Ideas 灵感看板(add_idea/update_idea/promote_idea/delete_idea)、开关内置 RSS 源(source)、调整 Token 预算(budget)、调试触发一次主动研究(wake_now)及暂停/恢复/停止调度。闲聊不是委托。",
     {"action": {"type": "string", "enum": list(ACTIONS)},
      "title": {"type": "string"}, "item_id": {"type": "integer"},
      "idea_id": {"type": "integer"}, "text": {"type": "string"}, "name": {"type": "string"},
@@ -119,10 +128,30 @@ def state(store, engine, now=None):
         }
 
 
+def check_wake_ready(store, engine, now=None):
+    now = time() if now is None else now
+    if not store.get("initialized"):
+        raise ValueError("请先运行 hermes proactive setup 或在面板点击「一键初始化主动调度」")
+    if store.get("paused", False):
+        raise ValueError("调度已暂停，请先恢复后再触发主动研究")
+    if engine.snapshot(now)["running"]:
+        raise ValueError("已有主动研究正在执行，请等待完成或先停止当前运行")
+    if not engine._allowance("foreground", now):
+        raise ValueError("当前周期前台 Token 预算已用尽，请调大预算或等待下个周期")
+
+
 def manage(store, engine, action, **args):
     if action == "note":
-        item_id = args["item_id"]
+        item_id = args.get("item_id")
+        if item_id is None:
+            raise ValueError("note requires item_id")
         return {"id": item_id, "title": store.item(item_id)["title"], "note": store.read_note(item_id)}
+    if action == "wake_now":
+        from .gateway_loop import request_wake
+        check_wake_ready(store, engine)
+        if request_wake(store):
+            return {"queued": True}
+        raise ValueError("Gateway 心跳未活跃，请先启动 Gateway 或在终端执行 hermes proactive wake-now")
     if action == "status":
         return state(store, engine)
     if action == "add_idea":
@@ -173,7 +202,7 @@ class CommandParser(argparse.ArgumentParser):
 
 def control_arguments(parser):
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("status", "stop", "pause", "resume"):
+    for action in ("status", "stop", "pause", "resume", "wake_now"):
         actions.add_parser(action, add_help=False)
     for action in ("pause_item", "resume_item", "complete", "cancel"):
         actions.add_parser(action, add_help=False).add_argument("item_id", type=int)
