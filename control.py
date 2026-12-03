@@ -147,9 +147,19 @@ def check_wake_ready(store, engine, now=None):
 def manage(store, engine, action, **args):
     action = action.replace("-", "_")
     if action == "push_sync":
-        return memory_sync.push_sync(store, engine, **args)
-    if action in ("memory_read", "memory_write", "inherit_memory", "export_since"):
-        return getattr(memory_sync, action)(store, **args)
+        keys = ("summary", "topics", "ideas", "memory_notes", "last_user_active_at", "source")
+        return memory_sync.push_sync(store, engine, **{k: args[k] for k in keys if k in args})
+    if action == "memory_read":
+        keys = ("name", "since", "query", "limit")
+        return memory_sync.memory_read(store, **{k: args[k] for k in keys if k in args})
+    if action == "memory_write":
+        keys = ("name", "content", "mode")
+        return memory_sync.memory_write(store, **{k: args[k] for k in keys if k in args})
+    if action == "inherit_memory":
+        return memory_sync.inherit_memory(store)
+    if action == "export_since":
+        keys = ("since", "ack")
+        return memory_sync.export_since(store, **{k: args[k] for k in keys if k in args})
     if action == "note":
         item_id = args.get("item_id")
         if item_id is None:
