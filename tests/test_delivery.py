@@ -8,7 +8,7 @@ from proactive_agent.store import Store
 
 def admitted(store):
     engine = Engine(store, Policy(quiet_start=0, quiet_end=0))
-    engine.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+    engine.db.execute("UPDATE motives SET tonic=100,phasic=10 WHERE name='care'")
     return engine, engine.tick()
 
 
@@ -53,8 +53,13 @@ def test_report_watermark_covers_only_logs_read_before_successful_delivery(tmp_p
             return SimpleNamespace(returncode=0, stdout=json.dumps({"success": success, "mirrored": True}))
         monkeypatch.setattr(runner.subprocess, "run", transport)
         send = lambda: runner.direct_send(ctx, store, engine, run.id, "period report", report_through=4)
+        store.db.execute("UPDATE motives SET backoff=.5,waiting=1 WHERE name='care'")
+        care = "SELECT tonic,phasic,backoff,waiting FROM motives WHERE name='care'"
+        before = tuple(store.db.execute(care).fetchone())
         assert not send()
+        assert tuple(store.db.execute(care).fetchone()) == before
         assert _coverage(store, store.get("last_report_at"), 4)["counts"] == {"item_created": 1}
         assert send()
+        assert tuple(store.db.execute(care).fetchone()) == (0, 0, 1, 0)
         assert store.get("last_report_at") == 4
         assert _coverage(store, store.get("last_report_at"), 6)["counts"] == {"note_appended": 1}

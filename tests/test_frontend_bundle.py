@@ -289,7 +289,7 @@ async function main() {
   assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('好奇探索') && content(n).includes('向外 · 看世界与 RSS')));
   assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('内省联结') && content(n).includes('向内 · 跨笔记与灵感碰撞')));
   assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('前瞻协助') && content(n).includes('对事 · 结合对话提前避坑备料')));
-  assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('自然交流') && content(n).includes('对人 · 久无互动温和连结')));
+  assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('自然交流') && content(n).includes('对人 · 分享有趣发现与自然交流')));
 
   if (mode === 'desktop') assert.match(nodes('main')[0].props.className, /h-full overflow-y-auto/);
   assert.equal(nodes('circle').length, 1);

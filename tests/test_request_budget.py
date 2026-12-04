@@ -27,7 +27,7 @@ def callbacks(tmp_path, monkeypatch):
     hooks.register(ctx)
     with Store(tmp_path) as store:
         engine = Engine(store, Policy())
-        store.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+        store.db.execute("UPDATE motives SET tonic=100,phasic=10 WHERE name='care'")
         run = engine.tick()
         bind = handles["pre_llm_call"]
         args = dict(user_message="PROACTIVE_RUN " + run.id + "\nwork", session_id="worker-session",

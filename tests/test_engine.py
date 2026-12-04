@@ -16,7 +16,7 @@ def engine(tmp_path):
 
 def full(e, item_id=None):
     if item_id is None:
-        e.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+        e.db.execute("UPDATE motives SET tonic=100,phasic=10 WHERE name='care'")
     else:
         e.db.execute("UPDATE items SET tonic=100 WHERE id=?", (item_id,))
 
@@ -48,7 +48,7 @@ def test_deadline_acceleration_and_exploration_saturation(engine):
     assert 60 < e.store.item(open_id)["tonic"] <= 65
 
 
-def test_explicit_anchors_resonance_and_chat_reset(engine):
+def test_explicit_anchors_resonance_and_chat_preserves_care(engine):
     e = engine
     a = e.store.create_item("unrelated title", keywords=["solar"], now=0)
     b = e.store.create_item("second", tags=["SOLAR"], now=0)
@@ -56,7 +56,8 @@ def test_explicit_anchors_resonance_and_chat_reset(engine):
     e.db.execute("UPDATE motives SET tonic=80 WHERE name='care'")
     e.chat("Solar arrays", now=100)
     assert e.store.item(a)["phasic"] == e.store.item(b)["phasic"] == 15
-    assert e.store.item(c)["phasic"] == e.snapshot(100)["pressure"]["care"]["total"] == 0
+    assert e.store.item(c)["phasic"] == 0
+    assert e.snapshot(100)["pressure"]["care"]["tonic"] == pytest.approx(68 + 12 * math.exp(-100 / DAY))
     e.tick(100+HALF_LIFE, draw=1)
     assert e.store.item(a)["phasic"] == pytest.approx(7.5)
 
@@ -287,7 +288,7 @@ def test_resume_while_daemon_off_skips_missed_period_and_ages_old_evidence(engin
     e = engine
     item = e.store.create_item("Weather", keywords=["wind"], now=0)
     e.chat("wind", now=100)
-    e.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+    e.db.execute("UPDATE motives SET tonic=90 WHERE name='care'")
     e.store.control("pause", now=101)
     assert e.tick(DAY) is None
     e.chat("wind", now=2*DAY-2)
@@ -295,7 +296,7 @@ def test_resume_while_daemon_off_skips_missed_period_and_ages_old_evidence(engin
     e.store.control("resume", now=2*DAY-1)
     e.restart(2*DAY-0.5)
     assert e.tick(2*DAY-0.5, draw=1) is None
-    assert e.snapshot()["pressure"]["care"]["total"] == 0
+    assert e.snapshot()["pressure"]["care"]["total"] == pytest.approx(90, abs=.001)
     assert e.store.item(item)["phasic"] < .001
     assert e.tick(2*DAY, draw=1).reasons == ["period"]
 
@@ -360,7 +361,7 @@ def test_idle_motive_curves(engine, material):
         0 if material == "blank" else 60 * (1 - math.exp(-23.5 / 28)))
     assert p["curiosity"]["tonic"] == pytest.approx(65 * (1 - math.exp(-23.75 / 24)))
     assert p["anticipation"]["tonic"] == 0
-    assert p["care"]["tonic"] == 16
+    assert p["care"]["tonic"] == pytest.approx(68 * (1 - math.exp(-1)))
 
 
 @pytest.mark.parametrize("urgent", [True, False])
@@ -417,3 +418,42 @@ def test_legacy_motives_migrate_once(tmp_path):
         before = store.db.total_changes
         Engine(store, now=100)
         assert store.db.total_changes == before
+
+
+@pytest.mark.parametrize("urgent", [False, True])
+def test_daily_activity_care_curve(engine, urgent):
+    if urgent:
+        duty = engine.store.create_item("deadline", is_user_responsibility=True, now=0)
+        engine.db.execute("UPDATE items SET tonic=85 WHERE id=?", (duty,))
+    for hours in (24, 32):
+        engine.chat("working", (hours - 2) * HOUR)
+        engine._advance(hours * HOUR)
+        expected = 68 * (1 - math.exp(-(0.35 if urgent else 1) * hours / 24))
+        assert engine.snapshot()["pressure"]["care"]["tonic"] == pytest.approx(expected)
+
+
+def test_long_silence_boost_and_cap(engine):
+    engine._advance(2 * DAY)
+    assert engine.snapshot()["pressure"]["care"]["tonic"] == pytest.approx(68 * (1 - math.exp(-2)) + 24)
+    engine._advance(4 * DAY)
+    assert engine.snapshot()["pressure"]["care"]["tonic"] == 100
+
+
+@pytest.mark.parametrize("mode,paused", [("pressure", False), ("pressure", True), ("heartbeat", False)])
+def test_care_discovery_and_completion_pulses(engine, mode, paused):
+    store = engine.store
+    Engine(store, replace(engine.policy, mode=mode), now=0)
+    item = store.create_item("research", now=0)
+    other = store.create_item("discard", now=0)
+    if paused:
+        store.control("pause", now=0)
+    store.db.execute("UPDATE motives SET backoff=.5,waiting=1 WHERE name='care'")
+    care = "SELECT phasic,waiting FROM motives WHERE name='care'"
+    store.append_note(item, "progress")
+    store.close_exploration(other, "abandoned")
+    assert tuple(store.db.execute(care).fetchone()) == (0, 1)
+    enabled = mode == "pressure" and not paused
+    store.append_note(item, "new [Finding]")
+    assert tuple(store.db.execute(care).fetchone()) == ((5, 0) if enabled else (0, 1))
+    store.close_exploration(item, "done")
+    assert tuple(store.db.execute(care).fetchone()) == ((10, 0) if enabled else (0, 1))

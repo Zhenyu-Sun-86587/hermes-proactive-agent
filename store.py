@@ -108,11 +108,11 @@ class Store:
         rows = self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         return set(names).issubset(row[0] for row in rows)
 
-    def _pulse_reflection(self):
+    def _pulse_motive(self, name, amount):
         mode = self.get("policy", {}).get("mode", self.scheduler_mode)
         if mode != "heartbeat" and not self.get("paused") and self.has_tables("motives"):
-            self.db.execute("UPDATE motives SET phasic=min(100,phasic+8*backoff),waiting=0 "
-                            "WHERE name='reflection'")
+            self.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 "
+                            "WHERE name=?", (amount, name))
 
     def __enter__(self):
         return self
@@ -285,6 +285,8 @@ class Store:
                 raise ValueError("a user decision is required to close this item")
             self.db.execute("UPDATE items SET goal=?,attention='waiting',updated_at=? WHERE id=?",
                             (goal, now, item_id))
+            if goal == "done":
+                self._pulse_motive("care", 10)
             self.log("exploration_closed", {"id": item_id, "goal": goal}, now)
 
     def append_note(self, item_id, text, *, now=None):
@@ -298,7 +300,9 @@ class Store:
                 raise ValueError(f"item {item_id} is paused")
             self.db.execute("UPDATE items SET note=note||?,updated_at=? WHERE id=?",
                             ("\n" + text + "\n", now, item_id))
-            self._pulse_reflection()
+            self._pulse_motive("reflection", 8)
+            if "[finding]" in text.lower():
+                self._pulse_motive("care", 10)
             self.log("note_appended", {"id": item_id, "characters": len(text), "excerpt": text[:180]}, now)
 
     def replace_note(self, item_id, before, after, *, now=None):
@@ -367,7 +371,7 @@ class Store:
             """, (IDEA_LIMIT - 1,))
             cursor = self.db.execute("INSERT INTO ideas(text,tags,created_at) VALUES (?,?,?)",
                                      (text, _labels(tags), now))
-            self._pulse_reflection()
+            self._pulse_motive("reflection", 8)
             self.log("idea_added", {"id": cursor.lastrowid, "text": text}, now)
             return cursor.lastrowid
 

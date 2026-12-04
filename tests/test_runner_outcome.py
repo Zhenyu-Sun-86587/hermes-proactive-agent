@@ -37,7 +37,7 @@ def test_oneshot_foreground_exit(tmp_path, monkeypatch, capsys, reason, pending,
     with Store(tmp_path) as store:
         engine = Engine(store)
         store.set("worker_profile", ctx.profile_name)
-        store.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+        store.db.execute("UPDATE motives SET tonic=100,phasic=10 WHERE name='care'")
         if expected_exit:
             with pytest.raises(SystemExit) as exit_status:
                 runner.run_loop(ctx, store, once=True)

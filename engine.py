@@ -170,7 +170,12 @@ class Engine:
         return not self.store.get("paused", False) and not self._quiet(now) and count < self.policy.max_messages
 
     def mark_sent(self, now=None):
-        self.db.execute("INSERT INTO deliveries VALUES(?)", (timestamp(now),))
+        now = timestamp(now)
+        with self.store.transaction():
+            self._advance(now)
+            self.db.execute("INSERT INTO deliveries VALUES(?)", (now,))
+            self.db.execute("UPDATE motives SET tonic=0,phasic=0,backoff=1,waiting=0 WHERE name='care'")
+            self.record_pressure(now, force=True)
 
     def _active(self):
         return self.db.execute("SELECT * FROM items WHERE goal='open' AND attention='active' ORDER BY id").fetchall()
@@ -293,8 +298,10 @@ class Engine:
         for r in self.db.execute("SELECT * FROM motives WHERE waiting=0").fetchall():
             k = pace * r["backoff"]
             if r["name"] == "care":
-                idle = max(0, now - max(start, last_chat + 8 * HOUR))
-                tonic = min(100.0, r["tonic"] + k * idle / HOUR)
+                dt = max(0, now - start)
+                tonic = 68 + (r["tonic"] - 68) * math.exp(-k * exploratory * dt / DAY)
+                long_idle = max(0, now - max(start, last_chat + DAY))
+                tonic = min(100.0, tonic + k * long_idle / HOUR)
             elif r["name"] == "reflection":
                 dt = max(0, now - max(start, last_chat + 30 * 60))
                 if not dt or not self._has_reflection_material():
@@ -358,11 +365,9 @@ class Engine:
             paused = self.store.get("paused", False)
             if not paused:
                 self._advance(now)
-            discharged = self.db.execute("SELECT tonic+phasic FROM motives WHERE name='care'").fetchone()[0] > 0
-            self.db.execute("UPDATE motives SET tonic=0,phasic=0,backoff=1,waiting=0 WHERE name='care'")
             self.store.set("last_chat", now)
             self._pulse(text, None, 12.0, now, paused=paused)
-            self.record_pressure(now, force=discharged)
+            self.record_pressure(now)
 
     def toggle_source(self, name, enabled):
         if name not in SOURCES:

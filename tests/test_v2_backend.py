@@ -14,7 +14,7 @@ import pytest
 from hermes_yaml import safe_load
 
 from proactive_agent import control, gateway_loop, integration, runner, setup, tracks
-from proactive_agent.engine import DAY, Engine, Policy
+from proactive_agent.engine import DAY, HALF_LIFE, Engine, Policy
 from proactive_agent.store import Store
 
 
@@ -476,7 +476,7 @@ def test_gateway_bridge_restart_and_unload(home, monkeypatch):
     subprocess.run([sys.executable, "-c", ";".join(command), str(directory / "scheduler.lock")], check=True)
     with Store(directory) as store:
         engine = Engine(store)
-        engine.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+        engine.db.execute("UPDATE motives SET tonic=100,phasic=10 WHERE name='care'")
         abandoned = engine.tick()
         assert not gateway_loop.gateway_active(store)
 
@@ -542,7 +542,7 @@ def test_dashboard_reads_during_worker_write(api, home):
 def test_foreground_motive_guidance():
     for name, cues in {"curiosity": ("RSS", "verify"), "reflection": ("note(id)", "ideas()", "assumptions"),
                        "anticipation": ("sync_inbox", "profile memory", "read-only"),
-                       "care": ("quiet period", "check-in", "finish quietly")}.items():
+                       "care": ("recent findings, synced topics, or memories", "check-in", "finish quietly")}.items():
         guidance = tracks.FOREGROUND.split(f"For a{'n' if name == 'anticipation' else ''} {name} target", 1)[1]
         assert all(cue in guidance.split("For a", 1)[0] for cue in cues)
 
@@ -617,10 +617,14 @@ def test_sync_inbox_housekeeping_lifecycle(api, home, monkeypatch):
         engine = Engine(store)
         store.set("last_housekeeping", now)
         store.db.execute("UPDATE motives SET tonic=10,phasic=5,backoff=.5,waiting=1 WHERE name='care'")
+        previous = store.get("pressure_at")
         entry = api.post("sync-inbox", json=dict(summary="prefers optics", ideas=["test lenses"],
                          memory_notes=["lens review"], last_user_active_at=now)).json()
         assert entry["status"] == "pending" and store.get("last_chat") == now
-        assert tuple(store.db.execute("SELECT tonic,phasic,backoff,waiting FROM motives WHERE name='care'").fetchone()) == (0,0,1,0)
+        elapsed = store.get("pressure_at") - previous
+        expected_phasic = 5 * 2 ** (-elapsed / HALF_LIFE) + 6 * .5
+        care = store.db.execute("SELECT tonic,phasic,backoff,waiting FROM motives WHERE name='care'").fetchone()
+        assert tuple(care) == pytest.approx((10, expected_phasic, .5, 0))
         for motive, pulse in (("anticipation",12), ("reflection",8)):
             assert store.db.execute("SELECT phasic FROM motives WHERE name=?", (motive,)).fetchone()[0] == pulse
         assert engine.tick(now+899, draw=1) is None

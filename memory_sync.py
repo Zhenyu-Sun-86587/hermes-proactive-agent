@@ -96,14 +96,15 @@ def push_sync(store, engine, summary, topics=None, ideas=None, memory_notes=None
     with store.transaction():
         now = row["created_at"] = time()
         newer_activity = active is not None and active > (store.get("last_chat") or 0)
-        if newer_activity or not store.get("paused"):
-            engine._advance(now)
+        paused = store.get("paused")
         if newer_activity:
+            if not paused:
+                engine._advance(min(active, now))
             store.set("last_chat", active)
-            if now - active < 8 * 3600:
-                store.db.execute("UPDATE motives SET tonic=0,phasic=0,backoff=1,waiting=0 WHERE name='care'")
-        if not store.get("paused") and engine.policy.mode != "heartbeat":
-            for motive, amount in (("anticipation", 12), ("reflection", 8)):
+        if not paused:
+            engine._advance(now)
+        if not paused and engine.policy.mode != "heartbeat":
+            for motive, amount in (("anticipation", 12), ("reflection", 8), ("care", 6)):
                 store.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 WHERE name=?",
                                  (amount, motive))
         engine.record_pressure(now, force=True)

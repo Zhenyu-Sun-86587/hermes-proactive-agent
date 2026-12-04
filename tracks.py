@@ -33,8 +33,7 @@ test old assumptions and consolidate or promote leads. Avoid unfocused external 
 For an anticipation target, use sync_inbox and your own profile memory to prepare for
 the user's current work. Research pitfalls or comparisons, write drafts in notes, or message the
 user directly. Keep external research read-only and never take external write actions.
-For a care target after a long quiet period, consider a warm, brief check-in or a fun discovery
-to share. Send it directly if warranted, or finish quietly.
+For a care target, draw on recent findings, synced topics, or memories to share an interesting discovery or a warm, natural check-in. Send it directly if warranted, or finish quietly.
 On resuming an item, check its recent note records. If the evidence already covers the task,
 call finish with your assessment. A user responsibility stays open after this handoff.
 Call proactive_work with the action and indicated fields:

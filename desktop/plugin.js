@@ -383,7 +383,7 @@ const motiveHints = {
   curiosity: '向外 · 看世界与 RSS',
   reflection: '向内 · 跨笔记与灵感碰撞',
   anticipation: '对事 · 结合对话提前避坑备料',
-  care: '对人 · 久无互动温和连结',
+  care: '对人 · 分享有趣发现与自然交流',
 };
 
 function Pressure({ data, request, revision }) {
