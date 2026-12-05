@@ -258,7 +258,7 @@ function Navigation({ data, workspace, setWorkspace, mutate, busy, refresh }) {
   const { runtime } = data;
   const action = (label, verb, props = {}) => button(label,
     () => mutate('/control', 'POST', { action: verb }, label + '指令已提交'), { disabled: busy, ...props });
-  const itemCount = new Set([...data.active, ...data.waiting, ...data.responsibilities].map(item => item.id)).size;
+  const itemCount = new Set([...data.active, ...data.waiting, ...data.responsibilities, ...(data.closed || [])].map(item => item.id)).size;
   const counts = { ideas: data.ideas.length, items: itemCount, records: data.recent_events.length };
   return area('pa-tabbar',
     h('nav', { className: 'pa-nav', 'aria-label': '主动调度工作台' }, ...workspaces.map(([id, label]) =>
@@ -476,13 +476,16 @@ function Note({ id, request }) {
 }
 
 function Items({ data, request, mutate }) {
-  const [tab, setTab] = useState('active');
+  const closed = data.closed || [];
+  const [tab, setTab] = useState(data.active.length || !closed.length ? 'active' : 'closed');
   const [open, setOpen] = useState(null);
   const tabs = [['active', '活跃槽 (' + data.active.length + '/' + data.active_limit + ')'],
-    ['responsibilities', '用户责任 (' + data.responsibilities.length + ')'], ['waiting', '等待休眠 (' + data.waiting.length + ')']];
+    ['responsibilities', '用户责任 (' + data.responsibilities.length + ')'], ['waiting', '等待休眠 (' + data.waiting.length + ')'],
+    ['closed', '已结束 (' + closed.length + ')']];
+  const items = tab === 'closed' ? closed : data[tab];
   return section('事项与研究笔记', null, h(ItemForm, { mutate }),
     area('pa-segments', ...tabs.map(([key, label]) => button(label, () => setTab(key), { key, 'aria-pressed': tab === key }))),
-    ...data[tab].map(item => {
+    ...items.map(item => {
       const paused = item.attention === 'paused';
       const act = (label, action) => button(label,
         () => mutate('/items/' + item.id + '/action', 'POST', { action }, '事项已更新'));
@@ -490,12 +493,13 @@ function Items({ data, request, mutate }) {
         area('pa-heading', button(item.title, () => setOpen(open === item.id ? null : item.id),
           { className: 'pa-title-button', 'aria-expanded': open === item.id, title: '查看研究笔记' }),
           item.is_user_responsibility && badge('用户责任', 'warn')),
-        muted('#' + item.id + ' · ' + ({ active: '活跃', waiting: '等待', paused: '已暂停' }[item.attention] || item.attention) +
+        muted('#' + item.id + ' · ' + ({ done: '已完成', abandoned: '已放弃', impossible: '无法完成', cancelled: '已取消' }[item.goal] ||
+        { active: '活跃', waiting: '等待', paused: '已暂停' }[item.attention]) +
           ' · 截止 ' + stamp(item.deadline)),
-        area('pa-actions', act(paused ? '恢复事项' : '暂停事项', paused ? 'resume_item' : 'pause_item'),
+        tab !== 'closed' && area('pa-actions', act(paused ? '恢复事项' : '暂停事项', paused ? 'resume_item' : 'pause_item'),
           act('标记完成', 'complete'), act('取消事项', 'cancel')),
         open === item.id && h(Note, { request, id: item.id }));
-    }), !data[tab].length && empty('此分组暂无事项。'));
+    }), !items.length && empty('此分组暂无事项。'));
 }
 
 const cronTemplate = '使用 proactive_manage 将本轮新增且允许共享的用户动态整理为 push_sync，包含 summary、topics、ideas、memory_notes 和真实的 last_user_active_at（带时区）。没有新增动态时跳过投递。用 export_since(since=上次成功保存的 cursor, ack=false) 读取全部变更，首次使用 since=0。复核事项笔记、摘要、记忆和 facts，去重后将有依据的结论写入主 Agent 记忆；成功后保存返回的 cursor 供下次使用。失败时保留旧游标重试。';
@@ -592,6 +596,8 @@ function Settings({ data, mutate }) {
   return section('推送渠道与配置', null,
     h('h3', null, '推送渠道'),
     area('pa-actions', badge(delivery.dry_run ? '观察模式 · dry-run' : '真实推送 · live', delivery.dry_run ? '' : 'good'),
+      muted('待发送 ' + (delivery.queue?.pending || 0) + ' · 回执待确认 ' +
+        ((delivery.queue?.uncertain || 0) + (delivery.queue?.sending || 0))),
       badge(delivery.can_send ? '允许发送' : '暂不可发送', delivery.can_send ? 'good' : 'warn'),
       muted('最近 24h 已发 ' + delivery.sent_last_24h + ' / ' + delivery.max_messages)),
     h('p', null, '当前目标（' + delivery.channel_source + '） · ' + (delivery.delivery_target || '尚未选择')),
@@ -621,6 +627,15 @@ function Settings({ data, mutate }) {
     h(Policy, { data, save }));
 }
 
+function runStatus(run) {
+  if (!run.ended) return '运行中';
+  const labels = { completed: '已完成', budget: 'Token 预算', token_overrun: 'Token 超出预留',
+    turn_limit: '回合上限', timeout: '运行超时', control: '用户控制',
+    scheduler_stopping: '调度器停止', scheduler_restart: '调度器重启', child_exit: '子进程退出',
+    worker_error: '执行错误', unsupported: '模型通道不支持', missing_finish: '未提交收尾' };
+  return labels[run.reason] || (run.interrupted ? '中断原因未知' : run.interrupted === 0 ? '已完成' : '—');
+}
+
 function Records({ data }) {
   const disclosure = (title, body) => h('details', { className: 'pa-disclosure' }, h('summary', null, title), body);
   function ledger(rows, cells, headings) {
@@ -635,8 +650,8 @@ function Records({ data }) {
     disclosure('自主预约 (' + data.timers.length + ')', ledger(data.timers,
       r => [r.id, stamp(r.at_time), r.purpose, r.item_id ?? '—'], ['ID', '预约时间', '目的', '事项'])),
     disclosure('最近运行账单 (' + data.recent_runs.length + ')', ledger(data.recent_runs,
-      r => [r.id, r.track, stamp(r.started), stamp(r.ended), count(r.spent), count(r.reserved), count(r.token_limit), r.targets.join(', ')],
-      ['Run ID', '轨道', '开始', '结束', '已耗', '预留', '上限', '目标'])),
+      r => [r.id, r.track, stamp(r.started), stamp(r.ended), count(r.spent), count(r.reserved), count(r.token_limit), runStatus(r), r.targets.join(', ')],
+      ['Run ID', '轨道', '开始', '结束', '已耗', '预留', '上限', '结果', '目标'])),
     disclosure('最近事件 (' + data.recent_events.length + ')', ledger(data.recent_events,
       e => [stamp(e.at), e.kind, JSON.stringify(e.detail)], ['时间', '事件', '详情'])),
     disclosure('完整状态 JSON', h('pre', null, JSON.stringify(data, null, 2))));

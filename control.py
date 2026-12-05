@@ -116,17 +116,29 @@ def state(store, engine, now=None):
             "delivery": {"channel_source": "default", "delivery_target": target,
                          "dry_run": store.get("dry_run", True), "can_send": bool(target and engine.can_send(now)),
                          "sent_last_24h": sent, "max_messages": engine.policy.max_messages,
-                         "available_targets": setup.targets(store.data_dir.parents[1])},
+                         "available_targets": setup.targets(store.data_dir.parents[1]),
+                         "queue": {r["status"]: r["count"] for r in store.db.execute(
+                            "SELECT status,count(*) AS count FROM outbox WHERE target=? GROUP BY status", (target,))}},
             "budget": snap["budget"], "policy": asdict(engine.policy), "pressure": pressure,
             **{k: board[k] for k in ("active", "waiting", "responsibilities")}, "active_limit": ACTIVE_LIMIT,
+            "closed": store.closed_items(),
             "ideas": store.ideas(), "idea_limit": IDEA_LIMIT,
             "sources": {r["name"]: {"enabled": bool(r["enabled"]), "pending": bool(r["pending"]),
                                     "high": SOURCES[r["name"]].high, "last_poll": r["last_poll"]}
                         for r in store.db.execute("SELECT * FROM feeds")},
             "timers": timers, "digests": {k: read_digest(store, k) for k in ("interests", "knowledge")},
             "recent_runs": [{**dict(r), "targets": json.loads(r["targets"])} for r in store.db.execute(
-                "SELECT id,track,started,ended,spent,reserved,token_limit,targets FROM runs "
-                "ORDER BY started DESC,rowid DESC LIMIT 30")],
+                """WITH recent AS (
+                      SELECT id,track,started,ended,spent,reserved,token_limit,targets,rowid
+                      FROM runs ORDER BY started DESC,rowid DESC LIMIT 30
+                   )
+                   SELECT r.id,r.track,r.started,r.ended,r.spent,r.reserved,r.token_limit,r.targets,
+                     json_extract(e.detail,'$.reason') AS reason,
+                     json_extract(e.detail,'$.interrupted') AS interrupted
+                   FROM recent r LEFT JOIN events e ON e.id=(
+                     SELECT id FROM events WHERE kind='run.finished' AND at=r.ended
+                       AND json_extract(detail,'$.run')=r.id ORDER BY id DESC LIMIT 1
+                   ) ORDER BY r.started DESC,r.rowid DESC""")],
             "recent_events": [{**dict(r), "detail": json.loads(r["detail"])} for r in store.db.execute(
                 "SELECT * FROM events ORDER BY at DESC,id DESC LIMIT 50")],
         }

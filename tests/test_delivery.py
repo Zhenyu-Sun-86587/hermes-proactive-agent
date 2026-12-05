@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
 
-from proactive_agent import integration, runner
+from proactive_agent import outbox, runner
 from proactive_agent.engine import Engine, Policy
 from proactive_agent.store import Store
 
@@ -56,10 +56,38 @@ def test_report_watermark_covers_only_logs_read_before_successful_delivery(tmp_p
         store.db.execute("UPDATE motives SET backoff=.5,waiting=1 WHERE name='care'")
         care = "SELECT tonic,phasic,backoff,waiting FROM motives WHERE name='care'"
         before = tuple(store.db.execute(care).fetchone())
-        assert not send()
+        assert send() == "queued"
         assert tuple(store.db.execute(care).fetchone()) == before
         assert _coverage(store, store.get("last_report_at"), 4)["counts"] == {"item_created": 1}
-        assert send()
+        store.db.execute("UPDATE outbox SET retry_at=0")
+        assert outbox.deliver(store, engine, runner.hermes_command)
         assert tuple(store.db.execute(care).fetchone()) == (0, 0, 1, 0)
         assert store.get("last_report_at") == 4
         assert _coverage(store, store.get("last_report_at"), 6)["counts"] == {"note_appended": 1}
+
+
+
+def test_quiet_delivery_survives_restart_and_obeys_route(tmp_path, monkeypatch):
+    with Store(tmp_path) as store:
+        engine, run = admitted(store)
+        store.set("dry_run", False)
+        store.set("delivery_target", "telegram:123")
+        monkeypatch.setattr(engine, "_quiet", lambda _: True)
+        sent = []
+        def transport(args, *, input, **kwargs):
+            sent.append((args, input))
+            return SimpleNamespace(returncode=0, stdout='{"success":true}')
+        monkeypatch.setattr(runner, "hermes_command", list)
+        monkeypatch.setattr(outbox.subprocess, "run", transport)
+        assert runner.direct_send(None, store, engine, run.id, "夜间发现") == "queued"
+        assert not runner.direct_send(None, store, engine, run.id, "夜间发现")
+        assert not sent
+        engine.finish(run.id, {})
+    with Store(tmp_path) as store:
+        engine = Engine(store, Policy(quiet_start=0, quiet_end=0))
+        store.set("delivery_target", "telegram:other")
+        assert not outbox.deliver(store, engine, list)
+        store.set("delivery_target", "telegram:123")
+        assert outbox.deliver(store, engine, list)
+        assert not outbox.deliver(store, engine, list)
+        assert len(sent) == 1 and sent[0][1] == "夜间发现"

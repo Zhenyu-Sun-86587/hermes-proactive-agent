@@ -17,6 +17,8 @@ INBOX_COOLDOWN = 15 * 60
 HOUR = 3600
 DAY = 24 * HOUR
 LEASE = 30 * 60
+MAX_TURNS = 50
+RUN_SECONDS = 900
 HALF_LIFE = 3 * HOUR
 LABELS = {"satisfied", "momentum", "no_progress", "blocked"}
 MOTIVES = ("curiosity", "reflection", "anticipation", "care")
@@ -25,7 +27,7 @@ MOTIVES = ("curiosity", "reflection", "anticipation", "care")
 @dataclass(frozen=True)
 class Policy:
     cycle_tokens: int = 500000
-    run_tokens: int = 120000
+    run_tokens: int = 360000
     reserve_tokens: int = 30000
     refractory_seconds: int = 2 * HOUR
     quiet_start: int = 22
@@ -84,6 +86,7 @@ CREATE INDEX IF NOT EXISTS run_session_task ON run_sessions(task_id);
 CREATE TABLE IF NOT EXISTS api_attempts(
  id INTEGER PRIMARY KEY,run_id TEXT NOT NULL REFERENCES runs(id),request_id TEXT NOT NULL,
  bound INTEGER NOT NULL,settled INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS api_attempts_run ON api_attempts(run_id);
 CREATE TABLE IF NOT EXISTS feeds(
  name TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, baseline INTEGER NOT NULL DEFAULT 0,
  last_poll REAL, observed REAL, pending INTEGER NOT NULL DEFAULT 0);
@@ -93,6 +96,10 @@ CREATE TABLE IF NOT EXISTS feed_entries(
  PRIMARY KEY(source,entry_id));
 CREATE TABLE IF NOT EXISTS deliveries(at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS deliveries_at ON deliveries(at);
+CREATE TABLE IF NOT EXISTS outbox(
+ id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, target TEXT NOT NULL, digest TEXT NOT NULL UNIQUE,
+ text TEXT NOT NULL, report_through REAL, created_at REAL NOT NULL, retry_at REAL NOT NULL,
+ attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending');
 """
 
 
@@ -124,7 +131,7 @@ class Engine:
         now = timestamp(now)
         store.scheduler_mode = policy.mode
         if not store.has_tables("motives", "feeds", "feed_entries", "timers", "runs", "deliveries",
-                                "run_sessions", "pressure_history", "api_attempts"):
+                                "run_sessions", "pressure_history", "api_attempts", "outbox"):
             self.db.executescript(_SCHEMA)
         motives = {row[0] for row in self.db.execute("SELECT name FROM motives")}
         feeds = {row[0] for row in self.db.execute("SELECT name FROM feeds")}
@@ -493,7 +500,7 @@ class Engine:
             self.store.log("usage", {"run": run_id, "tokens": tokens, "cost": cost}, timestamp(now))
             if tokens > bound:
                 self.store.log("request.overrun", {"run": run_id, "reserved": bound, "actual": tokens}, timestamp(now))
-                self.finish(run_id, None, now)
+                self.finish(run_id, None, now, reason="token_overrun")
 
     def account(self, run_id, tokens, cost=0, now=None):
         if tokens < 0:
@@ -519,30 +526,41 @@ class Engine:
             change = "tonic=0,phasic=0," + ("waiting=1" if key in MOTIVES else "attention='waiting'")
         self.db.execute(f"UPDATE {table} SET {change} WHERE {predicate}", (key,))
 
-    def _finish(self, run, labels, now):
+    def _finish(self, run, labels, now, *, reason=None, child_exit=None):
         valid = run["epoch"] == self.store.get("generation", 0) and not self.store.get("paused", False)
         if valid and run["track"] == "foreground":
             members = json.loads(run["members"])
             if labels is None:
-                labels_used = {key: "no_progress" for key in json.loads(run["targets"])}
+                findings = {str(r[0]) for r in self.db.execute(
+                    "SELECT json_extract(detail,'$.id') FROM events WHERE at>=? "
+                    "AND kind='foreground_action' AND json_extract(detail,'$.run')=? "
+                    "AND json_extract(detail,'$.finding') IS NOT NULL", (run["started"], run["id"]))}
+                labels_used = {key: "momentum" if key in findings else "no_progress"
+                               for key in json.loads(run["targets"])}
             else:
                 labels_used = labels
+            sent = self.db.execute(
+                "SELECT 1 FROM events WHERE at>=? AND kind='delivery.sent' "
+                "AND json_extract(detail,'$.run')=? LIMIT 1", (run["started"], run["id"])).fetchone()
             for key, label in labels_used.items():
                 if key not in members or label not in LABELS:
                     raise ValueError(f"Unknown pressure member or release label: {key} {label}")
-                self._discharge(key, label)
+                if key != "care" or not sent:
+                    self._discharge(key, label)
         self.db.execute("UPDATE runs SET ended=? WHERE id=?", (now, run["id"]))
         ownership.retire(self.store, run["id"])
         self.store.log("run.finished", {"run": run["id"], "interrupted": labels is None, "valid": valid,
-                                        "labels": labels, "tokens": run["spent"], "unsettled": run["reserved"]}, now)
+                                        "reason": reason or ("completed" if labels is not None else "unknown"),
+                                        "child_exit": child_exit, "labels": labels,
+                                        "tokens": run["spent"], "unsettled": run["reserved"]}, now)
 
         self.record_pressure(now, force=True)
 
-    def finish(self, run_id, labels, now=None):
+    def finish(self, run_id, labels, now=None, *, reason=None, child_exit=None):
         with self.store.transaction():
             run = self._running()
             if run and run["id"] == run_id:
-                self._finish(run, labels, timestamp(now))
+                self._finish(run, labels, timestamp(now), reason=reason, child_exit=child_exit)
 
     def _discard_paused_events(self):
         resumed = self.store.get("resumed_at", 0)
@@ -553,8 +571,9 @@ class Engine:
 
     def _recover_run(self, run, now):
         key = "release:" + run["id"]
-        self._finish(run, self.store.get(key), now)
-        self.db.execute("DELETE FROM state WHERE key=?", (key,))
+        labels = self.store.get(key)
+        self._finish(run, labels, now, reason="scheduler_restart" if labels is None else None)
+        self.db.execute("DELETE FROM state WHERE key IN (?,?)", (key, "turn_limit:" + run["id"]))
 
     def restart(self, now=None, *, tick_seconds=None):
         """Recover after taking the process lock. Regular single ticks keep their due timers."""

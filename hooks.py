@@ -10,7 +10,7 @@ from hermes_cli.config import load_config
 from providers import get_provider_profile
 
 from .control import policy
-from .engine import Engine
+from .engine import MAX_TURNS, Engine
 
 
 TOOLSETS = "web,session_search,memory,proactive_worker"
@@ -161,6 +161,36 @@ def _deepseek_count(request):
     return {"input_tokens": count}
 
 
+def _budget_prompt(request, wire, turns, limit, *, closeout=False):
+    """Place guidance in system context on each wire before estimating or counting tokens."""
+    text = (f"Proactive research limits: at most {turns} tool-calling rounds and {limit} total tokens "
+            "for this run, including repeated input. Work in small batches, save sourced findings, "
+            "and leave room to call proactive_work finish with labels and a short report.")
+    if closeout:
+        text += " Close out now. Call proactive_work finish with the evidence already saved."
+    body = dict(request)
+    extra = dict(body.get("extra_body") or {})
+    key = {"chat_completions": "messages", "codex_responses": "instructions"}.get(wire, "system")
+    layer = extra if key in extra else body
+    current = layer.get(key)
+    if wire == "chat_completions":
+        messages = list(current or [])
+        if messages and messages[0].get("role") in ("system", "developer") and isinstance(messages[0].get("content"), str):
+            messages[0] = {**messages[0], "content": text + "\n\n" + messages[0]["content"]}
+        else:
+            messages.insert(0, {"role": "system", "content": text})
+        layer[key] = messages
+    elif wire == "bedrock_converse":
+        layer[key] = [{"text": text}, *(current or [])]
+    elif isinstance(current, list) and wire == "anthropic_messages":
+        layer[key] = [{"type": "text", "text": text}, *current]
+    else:
+        layer[key] = text + ("\n\n" + current if current else "")
+    if extra:
+        body["extra_body"] = extra
+    return body
+
+
 def _bounded(request, remaining, api_mode, route, receipt, counted=None, *, allow_count=False):
     """Use invoiced input only for an identical request prefix on the same model route."""
     if api_mode not in NATIVE_WIRES:
@@ -279,6 +309,21 @@ def register(ctx):
                     # Hermes asks for a final assistant turn after a tool result. finish has
                     # already committed the model's labels and completed the research.
                     return _stop_reply(api_mode, "Research session finished.")
+                turns = store.get("turn_limit:" + run_id, ctx.get_config("max_turns", MAX_TURNS))
+                row = store.db.execute("SELECT token_limit FROM runs WHERE id=?", (run_id,)).fetchone()
+                attempt_stats = store.db.execute(
+                    "SELECT count(DISTINCT request_id), "
+                    "(SELECT bound FROM api_attempts WHERE run_id=? ORDER BY id DESC LIMIT 1) "
+                    "FROM api_attempts WHERE run_id=?", (run_id, run_id)).fetchone()
+                remaining = engine.remaining(run_id)
+                # Prompt before the final round, or while there is still headroom for a
+                # request similar in size to the last one and a short terminal reply.
+                closeout = type(turns) is int and attempt_stats[0] >= turns - 2
+                bound = attempt_stats[1] or 0
+                if bound >= 4096 and bound + 4096 <= remaining <= 2 * bound + 4096:
+                    closeout = True
+                if api_mode in NATIVE_WIRES:
+                    request = _budget_prompt(request, api_mode, turns, row["token_limit"], closeout=closeout)
                 route = (run_id, provider, base_url, model)
                 counted = None
                 count_result = None

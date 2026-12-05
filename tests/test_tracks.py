@@ -186,6 +186,8 @@ def test_housekeeping_interest_provenance_compaction_and_report(tmp_path, quiet,
         messages = []
         def deliver(text, cutoff):
             messages.append(text)
+            if quiet:
+                return "queued"
             if success:
                 store.set("last_report_at", cutoff)
             return success
@@ -200,7 +202,7 @@ def test_housekeeping_interest_provenance_compaction_and_report(tmp_path, quiet,
         assert store.read_note(item).endswith("x" * 100 + "\n")
         assert native.read_text() == "I read astronomy papers"
         assert (store.get("last_report_at") > 1) == advanced
-        assert messages == ([] if quiet else ["Recent observations"])
+        assert messages == ["Recent observations"]
 
 
 def test_repeat_interest_review_preserves_distinct_evidence_and_corrections(tmp_path):

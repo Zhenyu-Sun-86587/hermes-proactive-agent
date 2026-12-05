@@ -29,7 +29,7 @@ def test_oneshot_foreground_exit(tmp_path, monkeypatch, capsys, reason, pending,
             engine.reserve(run.id, pending)
         if reason:
             store.log("request.stopped", {"run": run.id, "reason": reason})
-        return child_exit
+        return child_exit, None
 
     monkeypatch.setattr(runner, "supervise", supervised_session)
     monkeypatch.setattr(runner.rss, "poll", lambda engine: None)
@@ -48,5 +48,5 @@ def test_oneshot_foreground_exit(tmp_path, monkeypatch, capsys, reason, pending,
         assert result["exit"] == (child_exit or expected_exit)
         if expected_exit and not child_exit:
             assert result["child_exit"] == 0
-        assert result.get("reason") == (None if expected_exit else "budget")
+        assert result["reason"] == (reason or "missing_finish")
         assert engine.snapshot()["running"] is None

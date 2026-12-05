@@ -1,6 +1,4 @@
 """Single-flight proactive worker and direct default delivery."""
-import fcntl
-import hashlib
 import json
 import os
 import signal
@@ -10,57 +8,27 @@ import time
 from contextlib import suppress
 from dataclasses import asdict
 
-from . import control, hooks, ownership, rss, tracks, setup
-from .engine import Engine, Run
+from . import control, hooks, outbox, ownership, rss, tracks, setup
+from .engine import MAX_TURNS, RUN_SECONDS, Engine, Run
 
 hermes_command = setup.hermes_argv
 
 
 def direct_send(ctx, store, engine, run_id, text, *, report_through=None):
-    """One delivery decision. Only a receipt can advance the report pointer."""
-    # Hermes can dispatch parallel tool calls inside a single admitted research session.
-    with (store.data_dir / "delivery.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    """Persist a send before attempting transport. Return True, False, or queued."""
+    with outbox.delivery_lock(store) as acquired:
+        if not acquired:
             return False
-        return _deliver(ctx, store, engine, run_id, text, report_through)
-
-
-def _deliver(ctx, store, engine, run_id, text, report_through):
-    target = store.get("delivery_target")
-    digest = hashlib.sha256(text.strip().encode()).hexdigest()
-    if not engine.is_current(run_id) or not engine.can_send():
-        return False
-    if store.get("dry_run", True) or not target:
-        store.log("delivery.skipped", {"run": run_id, "reason": "dry-run or unbound"})
-        return False
-    if not text.strip() or "MEDIA:" in text.upper():
-        store.log("delivery.skipped", {"run": run_id, "reason": "text messages only"})
-        return False
-    receipts = store.get("delivery_hashes", [])
-    if digest in receipts:
-        return False
-    # The default CLI performs a text-only direct send and its native session mirror.
-    command = hermes_command(["-p", "default", "send", "--to", target, "--json", "--file", "-"])
-    if not engine.is_current(run_id) or not engine.can_send():
-        return False
-    result = subprocess.run(command, input=text, capture_output=True, text=True, timeout=75)
-    if result.returncode:
-        store.log("delivery.failed", {"run": run_id, "exit": result.returncode})
-        return False
-    receipt = json.loads(result.stdout)
-    if not receipt.get("success") or receipt.get("skipped"):
-        store.log("delivery.failed", {"run": run_id, "reason": "no receipt"})
-        return False
-    with store.transaction():
-        engine.mark_sent()
-        if report_through is not None:
-            store.set("last_report_at", report_through)
-        store.set("delivery_hashes", (receipts + [digest])[-25:])
-        store.log("delivery.sent", {"run": run_id, "target": target, "hash": digest,
-                                    "mirrored": bool(receipt.get("mirrored"))})
-    return True
+        with store.transaction():
+            if not engine.is_current(run_id):
+                return False
+            entry = outbox.enqueue(store, run_id, text, report_through)
+        if entry is None:
+            return False
+        if outbox.deliver(store, engine, hermes_command, entry_id=entry, live_run=run_id):
+            return True
+        status = store.db.execute("SELECT status FROM outbox WHERE id=?", (entry,)).fetchone()[0]
+        return "queued" if status == "pending" else False
 
 
 def execute(ctx, store):
@@ -74,13 +42,14 @@ def execute(ctx, store):
 
 
 def supervise(ctx, store, engine, run, stopping=None):
-    seconds = ctx.get_config("run_seconds", 300)
-    turns = ctx.get_config("max_turns", 8)
+    seconds = ctx.get_config("run_seconds", RUN_SECONDS)
+    turns = ctx.get_config("max_turns", MAX_TURNS)
     if seconds <= 0 or turns <= 0:
         raise ValueError("run_seconds and max_turns must be positive")
     profile = setup.WORKER
     hooks.require_native(setup._config(store.data_dir.parents[1] / "profiles" / profile))
     if run.track == "foreground":
+        store.set("turn_limit:" + run.id, turns)
         prompt = tracks.foreground_prompt(ctx, store, engine, run)
         payload = f"PROACTIVE_RUN {run.id}\n{prompt}"
         args = ["-p", profile, "chat", "--query-file", "-", "--oneshot", "-Q",
@@ -90,7 +59,9 @@ def supervise(ctx, store, engine, run, stopping=None):
         args = ["-p", profile, "proactive", "execute-run"]
         payload = json.dumps(asdict(run))
     # The CLI's quiet-session SIGTERM handler interrupts its remote gateway turn.
-    deadline = time.monotonic() + seconds + 30
+    started = time.monotonic()
+    deadline = started + seconds + 30
+    stop_reason = None
     with subprocess.Popen(hermes_command(args), stdin=subprocess.PIPE, text=True,
                           stdout=subprocess.DEVNULL, cwd=store.data_dir,
                           start_new_session=True) as child:
@@ -102,6 +73,12 @@ def supervise(ctx, store, engine, run, stopping=None):
                 time.sleep(0.25)
         finally:
             if child.poll() is None:
+                if stopping is not None and stopping.is_set():
+                    stop_reason = "scheduler_stopping"
+                elif not engine.is_current(run.id):
+                    stop_reason = "control"
+                elif time.monotonic() >= deadline:
+                    stop_reason = "timeout"
                 with suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGTERM)
                 try:
@@ -109,42 +86,71 @@ def supervise(ctx, store, engine, run, stopping=None):
                 except subprocess.TimeoutExpired:
                     os.killpg(child.pid, signal.SIGKILL)
             child.wait()
-    return child.returncode
+    if stop_reason is None and time.monotonic() - started >= seconds:
+        stop_reason = "timeout"
+    return child.returncode, stop_reason
 
 
 def _execute_admitted(ctx, store, engine, run, stopping=None):
     labels = None
     budget_stop = False
+    code = None
+    reason = None
     try:
-        code = supervise(ctx, store, engine, run, stopping)
-        if not code:
-            labels = (store.get("release:" + run.id) if run.track == "foreground" else {})
+        code, reason = supervise(ctx, store, engine, run, stopping)
     finally:
         with store.transaction():
-            if labels is None and engine.is_current(run.id):
-                stop = store.db.execute("""
-                    SELECT json_extract(e.detail,'$.reason') AS reason, r.reserved
-                    FROM runs r JOIN events e ON e.at >= r.started
-                    WHERE r.id=? AND e.kind='request.stopped'
-                      AND json_extract(e.detail,'$.run')=r.id
-                    ORDER BY e.id DESC LIMIT 1
+            valid = engine.is_current(run.id)
+            if run.track == "foreground":
+                labels = store.get("release:" + run.id)
+            elif code == 0:
+                labels = {}
+            if not valid:
+                labels = None
+                reason = reason or "control"
+            elif labels is not None:
+                reason = "completed"
+            elif reason is None:
+                last_stop = store.db.execute("""
+                    SELECT json_extract(detail,'$.reason') FROM events
+                    WHERE kind='request.stopped' AND json_extract(detail,'$.run')=?
+                    ORDER BY id DESC LIMIT 1
                 """, (run.id,)).fetchone()
-                budget_stop = bool(stop and stop["reason"] == "budget" and not stop["reserved"])
-            engine.finish(run.id, labels)
-            store.db.execute("DELETE FROM state WHERE key=?", ("release:" + run.id,))
+                spent = store.db.execute(
+                    "SELECT reserved FROM runs WHERE id=?", (run.id,)).fetchone()
+                calls = store.db.execute(
+                    "SELECT count(DISTINCT request_id) FROM api_attempts WHERE run_id=?", (run.id,)).fetchone()[0]
+                if last_stop:
+                    reason = last_stop[0]
+                    budget_stop = reason == "budget" and not spent["reserved"]
+                elif code is None:
+                    reason = "worker_error"
+                elif code:
+                    reason = "child_exit"
+                elif run.track == "foreground" and calls >= ctx.get_config("max_turns", MAX_TURNS):
+                    reason = "turn_limit"
+                else:
+                    reason = "missing_finish"
+            if valid and run.track == "foreground":
+                tracks.queue_findings(store, run, interrupted=labels is None)
+            engine.finish(run.id, labels, reason=reason, child_exit=code)
+            store.db.execute("DELETE FROM state WHERE key IN (?,?)", ("release:" + run.id, "turn_limit:" + run.id))
 
-    failed = bool(code or (labels is None and not budget_stop))
-    result = {"run": run.id, "track": run.track, "exit": code or int(failed)}
-    if not code and failed:
+    failed = bool(labels is None and (code or not budget_stop))
+    result = {"run": run.id, "track": run.track, "exit": (code or 1) if failed else 0, "reason": reason}
+    if labels is None:
         result["child_exit"] = code
-    if not code and budget_stop:
-        result["reason"] = "budget"
     return result
 
 
 def heartbeat(ctx, store, stopping=None, *, force=False):
     engine = Engine(store, control.policy(store))
+    if stopping is not None and stopping.is_set():
+        return {"wake": False, "stopping": True}
     if not store.get("paused"):
+        with outbox.delivery_lock(store) as acquired:
+            if acquired:
+                outbox.deliver(store, engine, hermes_command)
         rss.poll(engine)
     if stopping is not None and stopping.is_set():
         return {"wake": False, "stopping": True}

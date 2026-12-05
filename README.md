@@ -28,7 +28,7 @@ hermes proactive setup --yes --timezone Asia/Shanghai
 hermes gateway
 ```
 
-默认 24 小时预算为 500,000 Token，单轮最多 120,000，预留 30,000 给内务（按日常 Hermes 会话消耗校准）。默认勿扰时段为 UTC 22 点至次日 8 点，24 小时最多推送 3 条。以上命令将时区设为上海。
+默认 24 小时预算为 500,000 Token，单次运行最多 360,000，预留 30,000 给内务。前台研究最多 50 轮、15 分钟，受剩余周期预算约束。默认勿扰时段为 UTC 22 点至次日 8 点，24 小时最多推送 3 条。以上命令将时区设为上海。
 
 使用 Hermes 默认的进程内插件模式。将整个 `$HERMES_HOME` 挂载为持久卷。共享 SQLite、摘要和锁保存在 `plugin-data/proactive-agent/`，会话保存在 `profiles/proactive/`。Docker 重启后内核释放旧锁，Gateway 从现有账本恢复。正常运行只需一个 Gateway 进程。
 
@@ -65,7 +65,11 @@ hermes -p proactive proactive note 1
 
 ## Web Dashboard 和 Desktop
 
-打开 Hermes Web Dashboard 或 Hermes Desktop 的主动研究面板，可以查看最近七天内最多 2,000 个压力快照、各成员压力、预算、预约、截止时间、摘要和研究笔记。压力模式下，下次运行时间是估计值；实际唤醒取决于心跳时的压力、输入事件和剩余预算。两个面板通过同一个 REST 后端管理事项、Ideas 与配置。
+打开 Hermes Web Dashboard 或 Hermes Desktop 的主动研究面板，可以查看最近七天内最多 2,000 个压力快照、各成员压力、预算、预约、截止时间、摘要和研究笔记。压力模式下，下次运行时间是估计值；实际唤醒取决于心跳时的压力、输入事件和剩余预算。两个面板通过同一个 REST 后端管理事项、Ideas 与配置。已关闭事项的研究笔记可在「事项与笔记 → 已结束」打开。运行账单显示收尾或中断原因。
+
+已经生成的简报在勿扰或达到推送配额时进入持久队列，可发送时由心跳投递。回执确认后才计入配额和推进周期汇报覆盖时间。回执不明确的投递会保留待确认状态，避免重复发送。
+
+搜索与正文提取可使用独立后端。使用仅支持搜索的 SearXNG 时，可在受支持的 Hermes 安装中运行 `hermes -p proactive config set web.extract_backend tavily` 配置正文提取。
 
 ## 调试与验证
 

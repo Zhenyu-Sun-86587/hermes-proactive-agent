@@ -45,6 +45,7 @@ STATE = {
         {"id": 1, "title": "跟进发布", "attention": "active", "is_user_responsibility": True, "deadline": None}
     ],
     "waiting": [], "responsibilities": [], "idea_limit": 25,
+    "closed": [{"id": 9, "title": "已结项的发布调查", "goal": "done", "deadline": None}],
     "ideas": [{"id": 2, "text": "研究发布记录", "tags": ["版本"], "created_at": 1799000000, "last_recalled": None, "cooldown_until": None}],
     "sources": {"hermes-releases": {"enabled": True, "high": True, "last_poll": None, "pending": False}},
     "delivery": {
@@ -56,6 +57,7 @@ STATE = {
     "recent_runs": [{
         "id": "run-40", "started": 1799995000, "ended": 1799995100, "track": "foreground",
         "spent": 42, "reserved": 20, "token_limit": 100, "targets": ["1"],
+        "interrupted": 1, "reason": "turn_limit",
     }],
     "recent_events": [{"id": 1, "at": 1799995100, "kind": "run.finished", "detail": {"spent": 42}}],
 }
@@ -96,6 +98,7 @@ async function rest(path, options = {}) {
     return { initialized: true, needs_gateway_restart: restart, gateway_started: !restart };
   }
   if (path.startsWith('/pressure-history?hours=')) return path.endsWith('=12') ? { labels: {}, series: [] } : history;
+  if (path === '/items/9/note') return { id: 9, note: '- [finding] 结项后仍可读' };
   if (path === '/items/1/note') return { id: 1, note: '- [finding] 已复核\n- [blocker] 等待数据' };
   if (path === '/control' && options.body?.action === 'stop') state.runtime.running_run_id = null;
   assert.notEqual(method, 'GET', path);
@@ -337,6 +340,10 @@ async function main() {
   sent('/items/1/action', 'POST', { action: 'pause_item' });
   await click('等待休眠 (0)');
   includes('此分组暂无事项');
+  await click('已结束 (1)');
+  await click('已结项的发布调查');
+  includes('结项后仍可读');
+  assert.ok(!visibleCopy().includes('取消事项'));
   await click('推送与配置');
   includes('custom-provider / custom-model');
   await click('重新同步 default 配置到 proactive');
@@ -360,7 +367,7 @@ async function main() {
   await fillForm('保存策略', {});
   sent('/config', 'PUT', { tick_seconds: 90 });
   await click('状态与日志');
-  for (const text of ['兴趣样本', '知识样本', '复查项目', 'run-40', 'run.finished']) includes(text);
+  for (const text of ['兴趣样本', '知识样本', '复查项目', 'run-40', 'run.finished', '回合上限']) includes(text);
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });
 """

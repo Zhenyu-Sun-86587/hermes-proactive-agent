@@ -187,12 +187,15 @@ def _install(root, model, provider):
             raise ValueError(f"conflicting plugin installation at {link}")
     default = _config(root)
     config = _config(worker)
+    extract_backend = (config.get("web") or {}).get("extract_backend")
     for key in ("providers", "custom_providers", "fallback_providers", "fallback_model", "web",
                 "web_search", "search"):
         if key in default:
             config[key] = default[key]
         else:
             config.pop(key, None)
+    if extract_backend:
+        config["web"] = {**(config.get("web") or {}), "extract_backend": extract_backend}
     route = _model_route(default)
     if model:
         route["default"] = model

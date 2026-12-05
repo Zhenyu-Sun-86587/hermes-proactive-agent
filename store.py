@@ -179,6 +179,13 @@ class Store:
             "responsibilities": [i for i in items if i["is_user_responsibility"]],
         }
 
+    def closed_items(self):
+        rows = self.db.execute("""
+            SELECT id,title,goal,updated_at,is_user_responsibility,deadline FROM items
+            WHERE goal!='open' ORDER BY updated_at DESC,id DESC
+        """)
+        return [dict(row) for row in rows]
+
     def create_item(self, title, *, is_user_responsibility=False, deadline=None,
                     keywords=(), tags=(), rss_sources=(), now=None):
         now = _time(now)

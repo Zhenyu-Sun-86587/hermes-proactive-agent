@@ -150,7 +150,7 @@ def test_tools_and_slash_accessible_to_any_bot_or_surface(home, monkeypatch):
 
 def test_default_budget_and_force_wake(home, api, monkeypatch):
     default_policy = Policy()
-    assert (default_policy.cycle_tokens, default_policy.run_tokens, default_policy.reserve_tokens) == (500000, 120000, 30000)
+    assert (default_policy.cycle_tokens, default_policy.run_tokens, default_policy.reserve_tokens) == (500000, 360000, 30000)
 
     # Engine.tick(force=True) bypasses refractory, probability threshold, and housekeeping preemption,
     # while still respecting pause, active run lock, and exhausted foreground budget.
@@ -542,7 +542,7 @@ def test_dashboard_reads_during_worker_write(api, home):
 def test_foreground_motive_guidance():
     for name, cues in {"curiosity": ("RSS", "verify"), "reflection": ("note(id)", "ideas()", "assumptions"),
                        "anticipation": ("sync_inbox", "profile memory", "read-only"),
-                       "care": ("recent findings, synced topics, or memories", "check-in", "finish quietly")}.items():
+                       "care": ("recent findings, synced topics, or memories", "check-in", "Report it")}.items():
         guidance = tracks.FOREGROUND.split(f"For a{'n' if name == 'anticipation' else ''} {name} target", 1)[1]
         assert all(cue in guidance.split("For a", 1)[0] for cue in cues)
 
@@ -668,3 +668,16 @@ def test_external_sync_cli_and_retention(home, capsys):
         kept = memory_sync.inbox(store)
         assert kept == [entry] + rows[-50:]
         assert "sync" in (store.data_dir / "sync_inbox.md").read_text()
+
+
+
+def test_completed_exploration_notes_are_listed_and_readable(api, home):
+    provision(home, "--yes")
+    with integration.user_store(None) as store:
+        item = store.create_item("Completed research")
+        store.append_note(item, "- [finding] Saved source evidence")
+        store.close_exploration(item, "done")
+        board = api.get("state").raise_for_status().json()
+        assert item not in {row["id"] for row in board["active"] + board["waiting"]}
+        assert [(row["id"], row["goal"]) for row in board["closed"]] == [(item, "done")]
+        assert "[finding] Saved source evidence" in api.get(f"items/{item}/note").json()["note"]

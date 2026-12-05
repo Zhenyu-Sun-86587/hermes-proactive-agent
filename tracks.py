@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from hermes_cli.config import load_config_readonly
 
 
-from . import memory_sync
+from . import memory_sync, outbox
 from .store import IDEA_LIMIT
 
 NOTE_THRESHOLD = 3600
@@ -26,6 +26,8 @@ including failed attempts and reasons for exclusion. Use the user's language.
 Start with the supplied targets, responsibilities and recalled ideas. For a release check, read
 the matching feed and request a small set of web results. As soon as evidence supports a finding,
 append it and record exclusions before further lookups. Finish when the requested work is covered.
+Use web_extract on primary sources before marking external claims as findings. Cite the source URL.
+If only snippets are available, record that limitation and use a failed or next note for unverified leads.
 When the supplied observations already establish a finding, append it directly.
 For a curiosity target, explore the outside world through RSS and interests and verify new leads.
 For a reflection target, start inward with note(id), ideas() and the digests. Cross-link findings,
@@ -33,7 +35,7 @@ test old assumptions and consolidate or promote leads. Avoid unfocused external 
 For an anticipation target, use sync_inbox and your own profile memory to prepare for
 the user's current work. Research pitfalls or comparisons, write drafts in notes, or message the
 user directly. Keep external research read-only and never take external write actions.
-For a care target, draw on recent findings, synced topics, or memories to share an interesting discovery or a warm, natural check-in. Send it directly if warranted, or finish quietly.
+For a care target, draw on recent findings, synced topics, or memories to share an interesting discovery or a warm, natural check-in. Report it if it is useful to the user.
 On resuming an item, check its recent note records. If the evidence already covers the task,
 call finish with your assessment. A user responsibility stays open after this handoff.
 Call proactive_work with the action and indicated fields:
@@ -43,8 +45,12 @@ ideas() reads the idea pool; responsibilities(offset) pages through ALL open obl
 idea(text,tags) saves a lead; explore(title,keywords,tags,rss_sources) creates an autonomous item;
 close(id,goal) ends autonomous items only (done/abandoned/impossible);
 schedule(id,at,purpose) requests a future ISO 8601 time with explicit timezone;
-source(name,enabled) toggles a built-in feed; send(text) sends directly to the user in default if allowed;
-finish(labels) ends this session. labels is an object mapping only handled pressure IDs to
+source(name,enabled) toggles a built-in feed; send(text) submits a message for delivery;
+finish(labels, report?) ends this session. Include a short user-facing report with source links for
+material findings, a completed investigation, or an actionable blocker. Skip the report for routine
+progress or material already submitted with send. Reports are queued during quiet hours.
+If close to a bound, stop researching and call finish with current findings and any remaining work.
+labels is an object mapping only handled pressure IDs to
 satisfied (relief only), momentum (promising unfinished work), no_progress, or blocked.
 Call finish even when nothing was handled, with an empty labels object. End the chat after finish."""
 WORK_SCHEMA = {
@@ -59,6 +65,7 @@ WORK_SCHEMA = {
             "query": {"type": "string"}, "id": {"type": "integer"},
             "offset": {"type": "integer", "minimum": 0}, "kind": {"type": "string"},
             "text": {"type": "string"}, "title": {"type": "string"},
+            "report": {"type": "string", "maxLength": 2000},
             **{key: {"type": "array", "items": {"type": "string"}}
                for key in ("keywords", "tags", "rss_sources")},
             "goal": {"type": "string"}, "at": {"type": "string"}, "purpose": {"type": "string"},
@@ -294,14 +301,44 @@ def foreground_action(store, engine, run_id, args, send):
             if not isinstance(labels, dict) or any(
                     k not in members or v not in LABELS for k, v in labels.items()):
                 raise ValueError("invalid pressure labels")
+            report = args.get("report", "").strip()
+            if len(report) > 2000:
+                raise ValueError("report exceeds 2000 characters")
+            if report and not _submitted(store, run_id):
+                outbox.enqueue(store, run_id, report)
             store.set("release:" + run_id, labels)
             return {"finished": True}
         if action != "send":
             result = _act(store, engine, args)
-            store.log("foreground_action", {"action": action, "id": args.get("id"), "run": run_id})
+            detail = {"action": action, "id": args.get("id"), "run": run_id}
+            if action == "append" and args["kind"] == "finding":
+                detail["finding"] = _clip(" ".join(args["text"].split()), 520)
+            store.log("foreground_action", detail)
             return {"result": result}
     # Delivery rechecks the live run immediately before contacting default.
-    return {"sent": send(args["text"])}
+    status = send(args["text"])
+    return {"sent": status is True, **({"queued": True} if status == "queued" else {})}
+
+
+def _submitted(store, run_id):
+    return store.db.execute(
+        "SELECT 1 FROM events WHERE kind IN ('delivery.sent','delivery.queued') "
+        "AND json_extract(detail,'$.run')=? LIMIT 1", (run_id,)).fetchone() is not None
+
+
+def queue_findings(store, run, *, interrupted):
+    """Give persisted findings a delivery path even when the model omits its report."""
+    if _submitted(store, run.id) or store.get("dry_run", True) or not store.get("delivery_target"):
+        return
+    rows = store.db.execute("""
+        SELECT json_extract(detail,'$.finding') FROM events
+        WHERE kind='foreground_action' AND json_extract(detail,'$.run')=?
+          AND json_extract(detail,'$.finding') IS NOT NULL
+        ORDER BY id DESC LIMIT 3
+    """, (run.id,)).fetchall()
+    if rows:
+        heading = "研究中断前保存的发现" if interrupted else "本次研究保存的发现"
+        outbox.enqueue(store, run.id, heading + "\n" + "\n".join(f"• {row[0]}" for row in reversed(rows)))
 
 
 def _act(store, engine, command):
@@ -445,7 +482,7 @@ def _update_interests(store, rows, authority):
 
 def _housekeeping(ctx, store, engine, run, send):
     cutoff = time.time()
-    should_report = "period" in run.reasons and engine.can_send()
+    should_report = "period" in run.reasons
     item_id, note = _long_note(store)
     # Only replace the prefix the reviewer actually saw. Preserve the rest byte-for-byte.
     room = max(0, min(10000, engine.remaining(run.id) - _REVIEW_OVERHEAD - 1700))
@@ -527,7 +564,7 @@ def _housekeeping(ctx, store, engine, run, send):
                     row.update(status="consumed", consumed_at=time.time())
             memory_sync.save_inbox(store, rows)
         store.log("housekeeping", {"inbox_consumed": len(processed), "interests_updated": updated, "reviewed_item": item_id})
-    if should_report and engine.can_send():
+    if should_report:
         # Global notes and ideas are appropriate maintenance inputs, but can describe
         # work already delivered. Only the interval ledger enters the report request.
         coverage = _coverage(store, store.get("last_report_at", 0), cutoff)

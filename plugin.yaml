@@ -10,9 +10,9 @@ provides_commands: [proactive_agent]
 config_schema:
   max_turns:
     type: int
-    default: 8
+    default: 50
     description: Native maximum tool-calling iterations per foreground session
   run_seconds:
     type: int
-    default: 300
+    default: 900
     description: Native wall-clock budget for each proactive chat

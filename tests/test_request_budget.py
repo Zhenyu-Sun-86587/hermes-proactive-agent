@@ -20,7 +20,7 @@ def callbacks(tmp_path, monkeypatch):
     monkeypatch.setattr(setup, "profile", lambda: "proactive")
     handles = {}
     ctx = SimpleNamespace(
-        get_config=lambda key, default=None: "autonomous", session_source=lambda: "tool",
+        get_config=lambda key, default=None: default, session_source=lambda: "tool",
         register_hook=handles.__setitem__, register_middleware=handles.__setitem__,
     )
     monkeypatch.setattr(integration, "worker_store", lambda _: Store(tmp_path))
@@ -75,7 +75,7 @@ def test_only_identical_invoiced_history_reuses_provider_input_count(callbacks, 
                                 api_request_id="first", session_id="worker-session")
     # 3k remain: enough for 1,600 measured input tokens and the new message,
     # insufficient for the original 6,600+ bytes without a matching receipt.
-    engine.db.execute("UPDATE runs SET token_limit=? WHERE id=?", (4630, run.id))
+    engine.account(run.id, run.limit - 4630)
     body["messages"] = [*messages, {"role": "assistant", "content": "新增"}]
     if change == "prefix":
         body["messages"][0] = {**messages[0], "content": "替" + messages[0]["content"][1:]}
@@ -166,8 +166,10 @@ def test_official_deepseek_count_and_readmission(callbacks, monkeypatch, case):
         counts.append(url)
         assert url == "https://api.deepseek.com/anthropic/v1/messages/count_tokens"
         assert not kwargs["follow_redirects"]
-        assert kwargs["json"] == {"model": request["model"], "messages": request["extra_body"]["messages"],
-                                  "system": request["system"]}
+        assert kwargs["json"]["model"] == request["model"]
+        assert kwargs["json"]["messages"] == request["extra_body"]["messages"]
+        assert kwargs["json"]["system"].endswith(request["system"])
+        assert "50 tool-calling rounds and 1800 total tokens" in kwargs["json"]["system"]
         # The independent writer succeeds during network I/O.
         if case == "pause":
             engine.store.control("pause")
