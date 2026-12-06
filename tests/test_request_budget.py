@@ -314,3 +314,27 @@ def test_provider_output_setting_can_lower_the_scheduler_cap(callbacks):
                              next_call=calls.append, api_mode="chat_completions", provider="deepseek",
                              session_id="worker-session", api_request_id="lower-cap")
     assert calls[0]["max_tokens"] == 42 and calls[0]["extra_body"] == {}
+
+
+def test_explicit_provider_rejection_releases_reservation_before_fallback(callbacks):
+    handles, engine, run = callbacks
+    args = dict(request={"messages": [{"role": "user", "content": "hello"}]},
+                api_mode="codex_responses", session_id="worker-session", api_request_id="fallback-req")
+
+    class Rejected(Exception):
+        status_code = 429
+
+    def reject(_):
+        raise Rejected("rate limited")
+
+    with pytest.raises(Rejected):
+        handles["llm_execution"](next_call=reject, **args)
+    assert tuple(engine.db.execute("SELECT spent,reserved FROM runs WHERE id=?", (run.id,)).fetchone()) == (0, 0)
+    assert [r[0] for r in engine.db.execute("SELECT settled FROM api_attempts WHERE run_id=?", (run.id,))] == [1]
+
+    handles["llm_execution"](next_call=lambda body: None, **{**args, "api_mode": "chat_completions"})
+    handles["post_api_request"](usage={"prompt_tokens": 80, "total_tokens": 120},
+                                session_id=args["session_id"], api_request_id=args["api_request_id"])
+    assert tuple(engine.db.execute("SELECT spent,reserved FROM runs WHERE id=?", (run.id,)).fetchone()) == (120, 0)
+    assert [r[0] for r in engine.db.execute("SELECT settled FROM api_attempts WHERE run_id=? ORDER BY id",
+                                            (run.id,))] == [1, 1]

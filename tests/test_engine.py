@@ -457,3 +457,27 @@ def test_care_discovery_and_completion_pulses(engine, mode, paused):
     assert tuple(store.db.execute(care).fetchone()) == ((5, 0) if enabled else (0, 1))
     store.close_exploration(item, "done")
     assert tuple(store.db.execute(care).fetchone()) == ((10, 0) if enabled else (0, 1))
+
+
+def test_broad_feed_requires_keyword_hit_and_releases_skip_canary(engine):
+    item = engine.store.create_item("ESP32 secure boot", keywords=["ESP32"], rss_sources=["hacker-news"], now=0)
+    engine.ingest("hacker-news", [feed_entry("hn-0", "baseline")], 0)
+    engine.ingest("hacker-news", [feed_entry("hn-0", "baseline"), feed_entry("hn-1", "unrelated show hn")], 1)
+    assert engine.store.item(item)["phasic"] == 0
+    assert engine.snapshot(1)["pressure"]["curiosity"]["phasic"] == 20
+    engine.ingest("hacker-news", [feed_entry("hn-0", "baseline"), feed_entry("hn-1", "unrelated show hn"),
+                                  feed_entry("hn-2", "esp32 boot analysis")], 2)
+    assert engine.store.item(item)["phasic"] == 20
+
+    engine.ingest("hermes-releases", [feed_entry("rel-0", "v0.23.6")], 0)
+    engine.ingest("hermes-releases", [
+        feed_entry("rel-0", "v0.23.6"),
+        feed_entry("canary.20261205T064525Z-v0.23.6", "canary.20261205T064525Z-v0.23.6"),
+    ], 10)
+    assert not engine.entries("canary")
+    assert engine.db.execute("SELECT pending FROM feeds WHERE name='hermes-releases'").fetchone()[0] == 0
+    assert engine.tick(11, draw=1) is None
+
+    engine.ingest("hermes-releases", [feed_entry("rel-1", "v0.24.0")], 12)
+    assert engine.db.execute("SELECT pending FROM feeds WHERE name='hermes-releases'").fetchone()[0] == 1
+    assert engine.tick(12, draw=1).reasons == ["rss:hermes-releases"]

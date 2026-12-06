@@ -11,13 +11,21 @@ from xml.etree import ElementTree as ET
 class Source:
     url: str
     high: bool = False
+    broad: bool = False
+    skip_prerelease: bool = False
 
 
 SOURCES = {
-    "hacker-news": Source("https://news.ycombinator.com/rss"),
-    "hermes-releases": Source("https://github.com/NousResearch/hermes-agent/releases.atom", high=True),
+    "hacker-news": Source("https://news.ycombinator.com/rss", broad=True),
+    "hermes-releases": Source("https://github.com/NousResearch/hermes-agent/releases.atom",
+                              high=True, skip_prerelease=True),
 }
 POLL_INTERVAL = 1800
+
+
+def is_prerelease(entry):
+    entry_id, title, link, _ = entry
+    return "canary" in f"{entry_id or ''} {title or ''} {link or ''}".casefold()
 
 
 def parse_feed(payload):

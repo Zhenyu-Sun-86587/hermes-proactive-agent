@@ -316,3 +316,37 @@ def test_structured_review_reconciles_real_engine_unknown_cost(tmp_path):
         events = store.events_since(0)
         assert [e["detail"]["cost"] for e in events if e["kind"] == "usage"] == [None, None]
         assert engine.snapshot()["budget"]["spent"] == 40
+
+
+def test_review_reserves_headroom_and_still_runs_on_tight_budget(tmp_path):
+    with Store(tmp_path) as store:
+        engine = Engine(store, Policy(quiet_start=0, quiet_end=0, cycle_tokens=50000, run_tokens=50000, reserve_tokens=50000),
+                        now=time.time() - 86500)
+        session = engine.tick()
+        payload = {"user_evidence": [], "memory_notes": "", "previous_interests": "", "previous_knowledge": "",
+                   "note_to_compact": "", "research": [], "ideas": []}
+        result = {"interests": [], "knowledge": "", "compact": "", "discard_ideas": [], "language": "zh"}
+
+        class Cushioned:
+            def complete_structured(self, **kwargs):
+                reserved = store.db.execute("SELECT reserved FROM runs WHERE id=?", (session.id,)).fetchone()[0]
+                actual = len(tracks._context_json(model, payload).encode("utf-8")) + tracks._REVIEW_OVERHEAD + kwargs["max_tokens"] + 1350
+                assert reserved >= actual
+                return SimpleNamespace(parsed=result, usage=SimpleNamespace(total_tokens=actual, cost_usd=None))
+
+        model = SimpleNamespace(llm=Cushioned(), redact_text=lambda text, force: text)
+        tracks._review(model, engine, session, payload)
+        assert not any(e["kind"] == "request.overrun" for e in store.events_since(0))
+
+        # Tight budget where available == max_tokens (1500): zero headroom left, still succeeds cleanly.
+        exact_needed = len(tracks._context_json(model, payload).encode("utf-8")) + tracks._REVIEW_OVERHEAD + 1500
+        already_spent = store.db.execute("SELECT spent FROM runs WHERE id=?", (session.id,)).fetchone()[0]
+        engine.db.execute("UPDATE runs SET token_limit=? WHERE id=?", (already_spent + exact_needed, session.id))
+
+        class ExactFit:
+            def complete_structured(self, **kwargs):
+                return SimpleNamespace(parsed=result, usage=SimpleNamespace(total_tokens=exact_needed, cost_usd=None))
+
+        model.llm = ExactFit()
+        tracks._review(model, engine, session, payload)
+        assert engine.remaining(session.id) == 0

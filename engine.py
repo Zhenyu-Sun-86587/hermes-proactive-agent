@@ -10,7 +10,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import ownership
-from .rss import SOURCES
+from .rss import SOURCES, is_prerelease
 
 
 INBOX_COOLDOWN = 15 * 60
@@ -342,7 +342,11 @@ class Engine:
         for r in self.db.execute("SELECT * FROM items WHERE goal='open' "
                                  "ORDER BY is_user_responsibility DESC,id").fetchall():
             keywords = json.loads(r["keywords"]) + json.loads(r["tags"])
-            if source not in json.loads(r["rss_sources"]) and not any(k in folded for k in keywords if k):
+            bound_sources = json.loads(r["rss_sources"])
+            keyword_hit = any(k.casefold() in folded for k in keywords if k)
+            source_obj = SOURCES.get(source)
+            source_hit = source in bound_sources and not (source_obj and source_obj.broad and keywords)
+            if not source_hit and not keyword_hit:
                 continue
             has_open_match = True
             if source is None and r["is_user_responsibility"]:
@@ -395,7 +399,7 @@ class Engine:
             baseline = feed["baseline"] and feed["observed"] >= self.store.get("resumed_at", 0)
             new = 0
             for entry_id, title, link, summary in entries:
-                if not entry_id:
+                if not entry_id or (source.skip_prerelease and is_prerelease((entry_id, title, link, summary))):
                     continue
                 inserted = self.db.execute(
                     "INSERT OR IGNORE INTO feed_entries VALUES(?,?,?,?,?,?)",

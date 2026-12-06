@@ -352,14 +352,35 @@ def register(ctx):
                     engine.reserve(run_id, bound)
                     attempt = store.db.execute("INSERT INTO api_attempts(run_id,request_id,bound) VALUES(?,?,?)",
                                                (run_id, api_request_id, bound))
+                    attempt_id = attempt.lastrowid
                     if signature:
-                        store.set("wire_request", {"attempt": attempt.lastrowid, **signature})
+                        store.set("wire_request", {"attempt": attempt_id, **signature})
         except Exception:
             # An escaping exception makes Hermes invoke the *unmodified* downstream
             # provider. Preserve the admission boundary and surface the underlying error.
             logging.getLogger(__name__).exception("Proactive request admission failed")
             return _stop_reply(api_mode)
-        response = next_call(body)
+        try:
+            response = next_call(body)
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            if status is None:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+            # Release pre-reservation only on explicit provider rejection (0 tokens billed),
+            # e.g. 429/401/402/403 before Hermes falls back to another provider with the same request_id.
+            # Ambiguous timeouts/disconnects still keep the reservation to prevent hidden overspend.
+            if status in (400, 401, 402, 403, 404, 422, 429):
+                with worker_store(ctx) as store:
+                    engine = Engine(store, policy(store))
+                    with store.transaction():
+                        row = store.db.execute(
+                            "SELECT id,bound,settled FROM api_attempts WHERE id=? AND run_id=?",
+                            (attempt_id, run_id),
+                        ).fetchone()
+                        if row and not row["settled"]:
+                            engine.settle(run_id, row["bound"], 0)
+                            store.db.execute("UPDATE api_attempts SET settled=1 WHERE id=?", (row["id"],))
+            raise
         # Hermes retries length-truncated Chat responses before post_api_request.
         # Settle the provider's available invoice before that retry can spend again.
         choices = getattr(response, "choices", None)

@@ -37,7 +37,9 @@ the user's current work. Research pitfalls or comparisons, write drafts in notes
 user directly. Keep external research read-only and never take external write actions.
 For a care target, draw on recent findings, synced topics, or memories to share an interesting discovery or a warm, natural check-in. Report it if it is useful to the user.
 On resuming an item, check its recent note records. If the evidence already covers the task,
-call finish with your assessment. A user responsibility stays open after this handoff.
+call finish with your assessment. If an open autonomous exploration item yields no new actionable
+evidence on re-check, close(id, "done") or label it blocked rather than repeatedly marking satisfied
+and leaving it open. A user responsibility stays open after this handoff.
 Call proactive_work with the action and indicated fields:
 search(query) matches a literal substring of cached titles, summaries or feed names
 (e.g. hermes-releases); note(id) reads an item;
@@ -216,7 +218,9 @@ def _review(ctx, engine, run, payload, *, report=False):
     max_tokens = _review_output_limit(available, config)
     if not 64 <= max_tokens <= available:
         raise ValueError("insufficient run budget for the next request")
-    bound = input_bound + max_tokens
+    base_bound = input_bound + max_tokens
+    headroom = min(available - max_tokens, max(2048, base_bound // 4))
+    bound = base_bound + headroom
     schema = REPORT_SCHEMA if report else REVIEW_SCHEMA
     instructions = _REVIEW_INSTRUCTIONS
     format_args = {"json_schema": schema}
