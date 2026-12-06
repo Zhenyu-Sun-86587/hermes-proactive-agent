@@ -47,7 +47,9 @@ STATE = {
     "waiting": [], "responsibilities": [], "idea_limit": 25,
     "closed": [{"id": 9, "title": "已结项的发布调查", "goal": "done", "deadline": None}],
     "ideas": [{"id": 2, "text": "研究发布记录", "tags": ["版本"], "created_at": 1799000000, "last_recalled": None, "cooldown_until": None}],
-    "sources": {"hermes-releases": {"enabled": True, "high": True, "last_poll": None, "pending": False}},
+    "sources": {"hermes-releases": {"url": "https://github.com/NousResearch/hermes-agent/releases.atom",
+                                    "enabled": True, "high": True, "broad": False, "exclude_keywords": ["canary"],
+                                    "last_poll": None, "pending": False}},
     "delivery": {
         "channel_source": "default", "delivery_target": "telegram:123", "dry_run": True,
         "can_send": True, "sent_last_24h": 1, "max_messages": 3, "available_targets": ["telegram:123", "test:456"],
@@ -358,6 +360,12 @@ async function main() {
   sent("/inherit-memory", "POST", {});
   await toggle('hermes-releases', false);
   sent('/config', 'PUT', { sources: { 'hermes-releases': false } });
+  await fillForm('添加 RSS 源', { name: 'custom-feed', url: 'https://example.com/feed.xml',
+    exclude_keywords: 'canary, nightly', broad: null, high: 'on' });
+  sent('/sources', 'POST', { name: 'custom-feed', url: 'https://example.com/feed.xml',
+    broad: false, high: true, exclude_keywords: ['canary', 'nightly'], enabled: true });
+  await click('删除');
+  sent('/sources/hermes-releases', 'DELETE');
   nodes('select').find(n => content(n).includes('test:456')).props.onChange({ target: { value: 'test:456' } });
   await update();
   await fillForm('保存目标', {});

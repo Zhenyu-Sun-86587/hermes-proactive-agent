@@ -64,7 +64,7 @@ def test_explicit_anchors_resonance_and_chat_preserves_care(engine):
 
 def test_shared_feed_does_not_resonate_with_an_item_evicted_in_the_same_pulse(engine):
     e = engine
-    source = "hacker-news"
+    source = "hermes-releases"
     weak = e.store.create_item("unhurried", is_user_responsibility=True, rss_sources=[source], now=0)
     for i in range(4):
         e.store.create_item(f"other {i}", is_user_responsibility=True, deadline=400+i, now=0)
@@ -461,13 +461,16 @@ def test_care_discovery_and_completion_pulses(engine, mode, paused):
 
 def test_broad_feed_requires_keyword_hit_and_releases_skip_canary(engine):
     item = engine.store.create_item("ESP32 secure boot", keywords=["ESP32"], rss_sources=["hacker-news"], now=0)
+    no_kw = engine.store.create_item("Bind HN without keywords", keywords=[], rss_sources=["hacker-news"], now=0)
     engine.ingest("hacker-news", [feed_entry("hn-0", "baseline")], 0)
     engine.ingest("hacker-news", [feed_entry("hn-0", "baseline"), feed_entry("hn-1", "unrelated show hn")], 1)
     assert engine.store.item(item)["phasic"] == 0
+    assert engine.store.item(no_kw)["phasic"] == 0
     assert engine.snapshot(1)["pressure"]["curiosity"]["phasic"] == 20
     engine.ingest("hacker-news", [feed_entry("hn-0", "baseline"), feed_entry("hn-1", "unrelated show hn"),
                                   feed_entry("hn-2", "esp32 boot analysis")], 2)
     assert engine.store.item(item)["phasic"] == 20
+    assert engine.store.item(no_kw)["phasic"] == 0
 
     engine.ingest("hermes-releases", [feed_entry("rel-0", "v0.23.6")], 0)
     engine.ingest("hermes-releases", [
@@ -481,3 +484,82 @@ def test_broad_feed_requires_keyword_hit_and_releases_skip_canary(engine):
     engine.ingest("hermes-releases", [feed_entry("rel-1", "v0.24.0")], 12)
     assert engine.db.execute("SELECT pending FROM feeds WHERE name='hermes-releases'").fetchone()[0] == 1
     assert engine.tick(12, draw=1).reasons == ["rss:hermes-releases"]
+
+
+def test_custom_rss_crud_migration_and_ssrf_guard(tmp_path):
+    # Legacy feeds table without url/high/broad/exclude_keywords migrates cleanly.
+    with Store(tmp_path / "legacy") as store:
+        store.db.executescript("""
+            CREATE TABLE feeds(name TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1,
+                               baseline INTEGER NOT NULL DEFAULT 0, last_poll REAL, observed REAL,
+                               pending INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO feeds(name, enabled) VALUES ('hacker-news', 1), ('hermes-releases', 0);
+        """)
+        engine = Engine(store, now=0)
+        records = engine.source_records()
+        assert records["hacker-news"]["url"] == "https://news.ycombinator.com/rss" and records["hacker-news"]["broad"]
+        assert not records["hermes-releases"]["enabled"] and records["hermes-releases"]["exclude_keywords"] == ["canary"]
+
+    with Store(tmp_path / "crud") as store:
+        engine = Engine(store, now=0)
+        created = engine.add_source("rust-blog", "https://blog.rust-lang.org/feed.xml",
+                                    high=True, broad=False, exclude_keywords=["nightly", "Nightly", "beta"])
+        assert created["exclude_keywords"] == ["nightly", "beta"] and created["high"] and not created["broad"]
+        updated = engine.update_source("rust-blog", exclude_keywords=["alpha"], enabled=False)
+        assert updated["exclude_keywords"] == ["alpha"] and not updated["enabled"]
+        engine.update_source("rust-blog", enabled=True)
+        engine.ingest("rust-blog", [feed_entry("r0", "baseline")], 1)
+        engine.ingest("rust-blog", [
+            feed_entry("r0", "baseline"),
+            feed_entry("r1", "Rust alpha release"),
+        ], 2)
+        assert engine.db.execute("SELECT pending FROM feeds WHERE name='rust-blog'").fetchone()[0] == 0
+
+        # Deleting hermes-releases persists across Engine restarts.
+        assert engine.delete_source("hermes-releases") == {"deleted": True, "name": "hermes-releases"}
+        assert "hermes-releases" not in Engine(store, now=3).source_records()
+
+        # SSRF guard & validation
+        for bad_url in ("http://127.0.0.1/feed.xml", "http://localhost:8080/rss", "https://192.168.1.1/feed",
+                        "http://169.254.169.254/latest", "ftp://example.com/rss", "https://user:pass@example.com/rss"):
+            with pytest.raises(ValueError):
+                engine.add_source("bad-src", bad_url)
+        with pytest.raises(ValueError):
+            engine.add_source("../bad", "https://example.com/rss")
+
+
+def test_stagnant_exploration_auto_demotes_without_affecting_responsibilities(engine):
+    e = engine
+    explore_id = e.store.create_item("Self research", is_user_responsibility=False, now=0)
+    duty_id = e.store.create_item("User duty", is_user_responsibility=True, now=0)
+
+    # 1st stagnant run (satisfied with no [finding] and no delivery) -> downgraded to no_progress (backoff=0.5)
+    e.db.execute("UPDATE items SET tonic=100,phasic=10 WHERE id=?", (explore_id,))
+    run1 = e.tick(10)
+    e.finish(run1.id, {str(explore_id): "satisfied"}, 11)
+    row1 = e.store.item(explore_id)
+    assert row1["attention"] == "active" and row1["backoff"] == 0.5 and row1["stagnant_runs"] == 1
+
+    # 2nd consecutive stagnant run -> auto-demoted to waiting & exploration_stagnant logged
+    e.db.execute("UPDATE items SET tonic=100,phasic=10 WHERE id=?", (explore_id,))
+    run2 = e.tick(2 * HOUR + 20)
+    e.finish(run2.id, {str(explore_id): "satisfied"}, 2 * HOUR + 21)
+    row2 = e.store.item(explore_id)
+    assert row2["attention"] == "waiting" and row2["tonic"] == 0 and row2["stagnant_runs"] == 2
+    assert any(ev["kind"] == "exploration_stagnant" for ev in e.store.events_since(0))
+
+    # Resuming clears stagnant_runs; a real [finding] also resets stagnant_runs and honors satisfied
+    e.store.control("resume_item", explore_id, now=2 * HOUR + 30)
+    assert e.store.item(explore_id)["stagnant_runs"] == 0
+    e.db.execute("UPDATE items SET tonic=100,phasic=10 WHERE id=?", (explore_id,))
+    run3 = e.tick(4 * HOUR + 40)
+    e.store.append_note(explore_id, "- [finding] Real new insight", now=4 * HOUR + 41)
+    e.finish(run3.id, {str(explore_id): "satisfied"}, 4 * HOUR + 42)
+    row3 = e.store.item(explore_id)
+    assert row3["attention"] == "active" and row3["backoff"] == 1 and row3["stagnant_runs"] == 0
+
+    # User responsibility items are never downgraded by safeguard B.
+    e.db.execute("UPDATE items SET tonic=100,phasic=10 WHERE id=?", (duty_id,))
+    run4 = e.tick(6 * HOUR + 50)
+    e.finish(run4.id, {str(duty_id): "satisfied"}, 6 * HOUR + 51)
+    assert e.store.item(duty_id)["attention"] == "active" and e.store.item(duty_id)["backoff"] == 1

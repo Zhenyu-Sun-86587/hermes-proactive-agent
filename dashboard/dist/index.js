@@ -391,7 +391,7 @@
           area('pa-grid', ...setupPolicyFields.map(([key, label, min, max]) =>
             h('label', { key, className: 'pa-field' }, label, h('input', { name: key, defaultValue: key === 'timezone' ? localTimezone : policy[key],
               type: min == null ? 'text' : 'number', min, max, required: true })))),
-          h('h3', null, '内置 RSS 源'), ...Object.entries(sources).map(([key, source]) =>
+          h('h3', null, 'RSS 订阅源'), ...Object.entries(sources).map(([key, source]) =>
             h('label', { key, className: 'pa-switch' }, key, h('input', { name: 'source-' + key, type: 'checkbox', defaultChecked: source.enabled })))),
         h('div', { className: 'pa-setup-footer' }, submit(writing ? '正在初始化…' : '一键初始化主动调度'))));
   }
@@ -419,6 +419,35 @@
           h('input', { name: key, type: min == null ? 'text' : 'number', min, max, required: true,
             step: min == null ? undefined : 1, value: current[key], onChange: edit(key) })))),
       h('div', null, h('button', { type: 'submit', className: 'pa-primary', disabled: !Object.keys(draft).length }, '保存策略')));
+  }
+
+  function SourceForm({ mutate }) {
+    async function add(event) {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const values = new FormData(form);
+      const name = values.get('name').trim();
+      const url = values.get('url').trim();
+      if (!name || !url) return;
+      const body = {
+        name, url,
+        broad: values.has('broad'),
+        high: values.has('high'),
+        exclude_keywords: tags(values.get('exclude_keywords')),
+        enabled: true,
+      };
+      if (await mutate('/sources', 'POST', body, 'RSS 源已添加')) form.reset();
+    }
+    return h('details', { className: 'pa-disclosure' }, h('summary', null, '＋ 新增 RSS 源'),
+      h('form', { onSubmit: add, className: 'pa-form' },
+        area('pa-grid',
+          field('源名称（小写字母/数字/-/_）', h('input', { name: 'name', required: true, placeholder: '例如 rust-blog' })),
+          field('RSS / Atom 地址', h('input', { name: 'url', required: true, placeholder: 'https://...' })),
+          field('排除关键词（逗号分隔，可选）', h('input', { name: 'exclude_keywords', placeholder: 'canary, nightly' }))),
+        area('pa-actions',
+          h('label', null, h('input', { name: 'broad', type: 'checkbox', defaultChecked: true }), ' 综合资讯源（按关键词匹配）'),
+          h('label', null, h('input', { name: 'high', type: 'checkbox' }), ' 高优直通唤醒')),
+        area('pa-actions', submit('添加 RSS 源'))));
   }
 
   function Settings({ data, mutate }) {
@@ -457,11 +486,16 @@
       muted('待整合 ' + data.sync_inbox.pending_count + ' 条 · 已整合 ' + data.sync_inbox.consumed_count +
         ' 条 · 最近投递 ' + stamp(data.sync_inbox.last_pushed_at)),
       h('details', null, h('summary', null, '主 Agent Cron 双向同步提示词模板'), h('p', null, cronTemplate))),
-      h('h3', null, '内置 RSS 源'), ...Object.entries(data.sources).map(([key, source]) =>
+      h('h3', null, 'RSS 订阅源'), h(SourceForm, { mutate }), ...Object.entries(data.sources).map(([key, source]) =>
         h('div', { key, className: 'pa-source' },
           toggle(key, source.enabled, checked => save({ sources: { [key]: checked } })),
-          source.high && badge('高优先级', 'warn'), muted(source.pending ? '待处理' : '无待处理'),
-          muted('上次轮询 ' + stamp(source.last_poll)))),
+          source.high && badge('高优先级', 'warn'),
+          source.broad && badge('综合源'),
+          source.url && muted(source.url),
+          (source.exclude_keywords || []).length > 0 && muted('排除: ' + source.exclude_keywords.join(', ')),
+          muted(source.pending ? '待处理' : '无待处理'),
+          muted('上次轮询 ' + stamp(source.last_poll)),
+          button('删除', () => mutate('/sources/' + encodeURIComponent(key), 'DELETE', undefined, 'RSS 源已删除')))),
       h(Policy, { data, save }));
   }
 

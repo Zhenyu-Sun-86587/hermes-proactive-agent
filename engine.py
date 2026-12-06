@@ -10,7 +10,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import ownership
-from .rss import SOURCES, is_prerelease
+from .rss import SOURCES, Source, is_excluded, normalize_excludes, validate_feed_url, validate_source_name
 
 
 INBOX_COOLDOWN = 15 * 60
@@ -88,7 +88,10 @@ CREATE TABLE IF NOT EXISTS api_attempts(
  bound INTEGER NOT NULL,settled INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS api_attempts_run ON api_attempts(run_id);
 CREATE TABLE IF NOT EXISTS feeds(
- name TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, baseline INTEGER NOT NULL DEFAULT 0,
+ name TEXT PRIMARY KEY, url TEXT NOT NULL DEFAULT '',
+ high INTEGER NOT NULL DEFAULT 0, broad INTEGER NOT NULL DEFAULT 1,
+ exclude_keywords TEXT NOT NULL DEFAULT '[]',
+ enabled INTEGER NOT NULL DEFAULT 1, baseline INTEGER NOT NULL DEFAULT 0,
  last_poll REAL, observed REAL, pending INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS feed_entries(
  source TEXT NOT NULL REFERENCES feeds(name), entry_id TEXT NOT NULL, title TEXT NOT NULL,
@@ -134,12 +137,30 @@ class Engine:
                                 "run_sessions", "pressure_history", "api_attempts", "outbox"):
             self.db.executescript(_SCHEMA)
         motives = {row[0] for row in self.db.execute("SELECT name FROM motives")}
-        feeds = {row[0] for row in self.db.execute("SELECT name FROM feeds")}
-        if store.get("origin") is not None and motives.issuperset(MOTIVES) and feeds.issuperset(SOURCES):
+        feed_cols = {row[1] for row in self.db.execute("PRAGMA table_info(feeds)")}
+        need_feed_migration = not {"url", "high", "broad", "exclude_keywords"}.issubset(feed_cols)
+        feeds_seeded = bool(store.get("feeds_seeded", False))
+        if store.get("origin") is not None and motives.issuperset(MOTIVES) and not need_feed_migration and feeds_seeded:
             return
         with store.transaction():
             self.db.executemany("INSERT OR IGNORE INTO motives(name) VALUES(?)", [(n,) for n in MOTIVES])
-            self.db.executemany("INSERT OR IGNORE INTO feeds(name) VALUES(?)", [(n,) for n in SOURCES])
+            feed_cols = {row[1] for row in self.db.execute("PRAGMA table_info(feeds)")}
+            for col, spec in (("url", "TEXT NOT NULL DEFAULT ''"), ("high", "INTEGER NOT NULL DEFAULT 0"),
+                              ("broad", "INTEGER NOT NULL DEFAULT 1"), ("exclude_keywords", "TEXT NOT NULL DEFAULT '[]'")):
+                if col not in feed_cols:
+                    self.db.execute(f"ALTER TABLE feeds ADD COLUMN {col} {spec}")
+            if not store.get("feeds_seeded", False):
+                for name, src in SOURCES.items():
+                    excludes = json.dumps(list(src.exclude_keywords))
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO feeds(name,url,high,broad,exclude_keywords) VALUES(?,?,?,?,?)",
+                        (name, src.url, int(src.high), int(src.broad), excludes),
+                    )
+                    self.db.execute(
+                        "UPDATE feeds SET url=?,high=?,broad=?,exclude_keywords=? WHERE name=? AND url=''",
+                        (src.url, int(src.high), int(src.broad), excludes, name),
+                    )
+                store.set("feeds_seeded", True)
             if store.get("origin") is None:
                 store.set("origin", now)
                 store.set("pressure_at", now)
@@ -339,13 +360,14 @@ class Engine:
         matched = []
         has_open_match = False
         folded = text.casefold()
+        feed_meta = self.db.execute("SELECT broad FROM feeds WHERE name=?", (source,)).fetchone() if source else None
+        is_broad = bool(feed_meta["broad"]) if feed_meta is not None else True
         for r in self.db.execute("SELECT * FROM items WHERE goal='open' "
                                  "ORDER BY is_user_responsibility DESC,id").fetchall():
             keywords = json.loads(r["keywords"]) + json.loads(r["tags"])
             bound_sources = json.loads(r["rss_sources"])
             keyword_hit = any(k.casefold() in folded for k in keywords if k)
-            source_obj = SOURCES.get(source)
-            source_hit = source in bound_sources and not (source_obj and source_obj.broad and keywords)
+            source_hit = source in bound_sources and not is_broad
             if not source_hit and not keyword_hit:
                 continue
             has_open_match = True
@@ -380,26 +402,105 @@ class Engine:
             self._pulse(text, None, 12.0, now, paused=paused)
             self.record_pressure(now)
 
+    def sources(self):
+        return {
+            r["name"]: Source(
+                r["url"], bool(r["high"]), bool(r["broad"]),
+                tuple(json.loads(r["exclude_keywords"])),
+            )
+            for r in self.db.execute("SELECT name,url,high,broad,exclude_keywords FROM feeds WHERE url!='' ORDER BY name")
+        }
+
+    def source_records(self):
+        return {
+            r["name"]: {
+                "url": r["url"],
+                "enabled": bool(r["enabled"]),
+                "pending": bool(r["pending"]),
+                "high": bool(r["high"]),
+                "broad": bool(r["broad"]),
+                "exclude_keywords": json.loads(r["exclude_keywords"]),
+                "last_poll": r["last_poll"],
+            }
+            for r in self.db.execute("SELECT * FROM feeds ORDER BY name")
+        }
+
+    def add_source(self, name, url, *, high=False, broad=True, exclude_keywords=(), enabled=True):
+        name = validate_source_name(name)
+        url = validate_feed_url(url)
+        excludes = list(normalize_excludes(exclude_keywords))
+        with self.store.transaction():
+            if self.db.execute("SELECT 1 FROM feeds WHERE name=?", (name,)).fetchone():
+                raise ValueError(f"RSS 源已存在: {name}")
+            self.db.execute(
+                "INSERT INTO feeds(name,url,high,broad,exclude_keywords,enabled) VALUES(?,?,?,?,?,?)",
+                (name, url, int(bool(high)), int(bool(broad)), json.dumps(excludes), int(bool(enabled))),
+            )
+            self.store.set("generation", self.store.get("generation") + 1)
+            self.store.log("source.added", {"name": name, "url": url, "high": bool(high),
+                                            "broad": bool(broad), "exclude_keywords": excludes, "enabled": bool(enabled)})
+        return {"name": name, **self.source_records()[name]}
+
+    def update_source(self, name, *, url=None, high=None, broad=None, exclude_keywords=None, enabled=None):
+        from .store import MissingRecord
+        with self.store.transaction():
+            row = self.db.execute("SELECT * FROM feeds WHERE name=?", (name,)).fetchone()
+            if not row:
+                raise MissingRecord(f"Unknown feed: {name}")
+            updates = {}
+            if url is not None:
+                cleaned = validate_feed_url(url)
+                if cleaned != row["url"]:
+                    updates.update(url=cleaned, baseline=0, pending=0, last_poll=None)
+            if high is not None:
+                updates["high"] = int(bool(high))
+            if broad is not None:
+                updates["broad"] = int(bool(broad))
+            if exclude_keywords is not None:
+                updates["exclude_keywords"] = json.dumps(list(normalize_excludes(exclude_keywords)))
+            if enabled is not None and int(bool(enabled)) != row["enabled"]:
+                updates.update(enabled=int(bool(enabled)), pending=0, baseline=0, last_poll=None)
+            if updates:
+                assignments = ", ".join(f"{k}=?" for k in updates)
+                self.db.execute(f"UPDATE feeds SET {assignments} WHERE name=?", (*updates.values(), name))
+                self.store.set("generation", self.store.get("generation") + 1)
+                self.store.log("source.updated", {"name": name, "fields": sorted(updates)})
+        return {"name": name, **self.source_records()[name]}
+
+    def delete_source(self, name):
+        from .store import MissingRecord
+        with self.store.transaction():
+            if not self.db.execute("SELECT 1 FROM feeds WHERE name=?", (name,)).fetchone():
+                raise MissingRecord(f"Unknown feed: {name}")
+            self.db.execute("DELETE FROM feed_entries WHERE source=?", (name,))
+            self.db.execute("DELETE FROM feeds WHERE name=?", (name,))
+            self.store.set("generation", self.store.get("generation") + 1)
+            self.store.log("source.deleted", {"name": name})
+        return {"deleted": True, "name": name}
+
     def toggle_source(self, name, enabled):
-        if name not in SOURCES:
-            raise ValueError("Unknown built-in feed")
+        if not self.db.execute("SELECT 1 FROM feeds WHERE name=?", (name,)).fetchone():
+            raise ValueError("Unknown feed")
         self.db.execute("UPDATE feeds SET enabled=?,pending=0,baseline=0,last_poll=NULL WHERE name=? AND enabled!=?",
                         (int(enabled), name, int(enabled)))
 
     def ingest(self, name, entries, now=None, epoch=None):
-        source = SOURCES[name]
         now = timestamp(now)
         with self.store.transaction():
             feed = self.db.execute("SELECT * FROM feeds WHERE name=?", (name,)).fetchone()
+            if not feed:
+                raise ValueError("Unknown feed")
             if self.store.get("paused", False) or not feed["enabled"]:
                 return
             if epoch is not None and epoch != self.store.get("generation", 0):
                 return
+            excludes = json.loads(feed["exclude_keywords"])
+            is_high = bool(feed["high"])
             self._advance(now)
             baseline = feed["baseline"] and feed["observed"] >= self.store.get("resumed_at", 0)
             new = 0
             for entry_id, title, link, summary in entries:
-                if not entry_id or (source.skip_prerelease and is_prerelease((entry_id, title, link, summary))):
+                if not entry_id or is_excluded((entry_id, title, link, summary), excludes):
                     continue
                 inserted = self.db.execute(
                     "INSERT OR IGNORE INTO feed_entries VALUES(?,?,?,?,?,?)",
@@ -413,7 +514,7 @@ class Engine:
                     # Refresh entries cached before Atom content was ingested, without a second pulse.
                     self.db.execute("UPDATE feed_entries SET summary=? WHERE source=? AND entry_id=? AND summary=''",
                                     (summary[:2048], name, entry_id))
-            pending = bool(baseline and (feed["pending"] or (new and source.high)))
+            pending = bool(baseline and (feed["pending"] or (new and is_high)))
             self.db.execute("UPDATE feeds SET baseline=1,observed=?,pending=? WHERE name=?",
                             (now, int(pending), name))
             if new or not baseline:
@@ -534,11 +635,12 @@ class Engine:
         valid = run["epoch"] == self.store.get("generation", 0) and not self.store.get("paused", False)
         if valid and run["track"] == "foreground":
             members = json.loads(run["members"])
+            findings = {str(r[0]) for r in self.db.execute(
+                "SELECT json_extract(detail,'$.id') FROM events WHERE at>=? "
+                "AND ((kind='foreground_action' AND json_extract(detail,'$.run')=? AND json_extract(detail,'$.finding') IS NOT NULL) "
+                "OR (kind='note_appended' AND lower(json_extract(detail,'$.excerpt')) LIKE '%[finding]%'))",
+                (run["started"], run["id"]))}
             if labels is None:
-                findings = {str(r[0]) for r in self.db.execute(
-                    "SELECT json_extract(detail,'$.id') FROM events WHERE at>=? "
-                    "AND kind='foreground_action' AND json_extract(detail,'$.run')=? "
-                    "AND json_extract(detail,'$.finding') IS NOT NULL", (run["started"], run["id"]))}
                 labels_used = {key: "momentum" if key in findings else "no_progress"
                                for key in json.loads(run["targets"])}
             else:
@@ -546,9 +648,30 @@ class Engine:
             sent = self.db.execute(
                 "SELECT 1 FROM events WHERE at>=? AND kind='delivery.sent' "
                 "AND json_extract(detail,'$.run')=? LIMIT 1", (run["started"], run["id"])).fetchone()
+            delivered = bool(sent or self.db.execute(
+                "SELECT 1 FROM events WHERE at>=? AND kind='delivery.queued' "
+                "AND json_extract(detail,'$.run')=? LIMIT 1", (run["started"], run["id"])).fetchone())
             for key, label in labels_used.items():
                 if key not in members or label not in LABELS:
                     raise ValueError(f"Unknown pressure member or release label: {key} {label}")
+                if key not in MOTIVES:
+                    item_row = self.db.execute(
+                        "SELECT is_user_responsibility, goal, attention, stagnant_runs FROM items WHERE id=?",
+                        (key,),
+                    ).fetchone()
+                    if (item_row and not item_row["is_user_responsibility"]
+                            and item_row["goal"] == "open" and item_row["attention"] == "active"):
+                        if key in findings or delivered:
+                            self.db.execute("UPDATE items SET stagnant_runs=0 WHERE id=?", (key,))
+                        elif label == "satisfied":
+                            stagnant = item_row["stagnant_runs"] + 1
+                            self.db.execute("UPDATE items SET stagnant_runs=? WHERE id=?", (stagnant, key))
+                            if stagnant >= 2:
+                                label = "blocked"
+                                self.store.log("exploration_stagnant",
+                                               {"id": int(key), "stagnant_runs": stagnant, "action": "waiting"}, now)
+                            else:
+                                label = "no_progress"
                 if key != "care" or not sent:
                     self._discharge(key, label)
         self.db.execute("UPDATE runs SET ended=? WHERE id=?", (now, run["id"]))

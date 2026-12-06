@@ -7,7 +7,6 @@ from datetime import datetime
 from time import time
 
 from . import setup, memory_sync
-from .rss import SOURCES
 from .store import ACTIVE_LIMIT, IDEA_LIMIT
 
 
@@ -26,22 +25,24 @@ ACTIONS = (
     "assign", "note", "wake_now", "stop", "pause", "resume",
     "pause_item", "resume_item", "cancel", "complete",
     "add_idea", "delete_idea", "update_idea", "promote_idea",
-    "source", "budget", "push_sync", "export_since", "memory_read", "memory_write", "inherit_memory",
+    "source", "add_source", "update_source", "delete_source",
+    "budget", "push_sync", "export_since", "memory_read", "memory_write", "inherit_memory",
 )
 MANAGE_SCHEMA = _schema(
     "proactive_manage",
-    "仅在当前用户明确要求时操作主动研究系统：交办/暂停/恢复/完成/取消事项、读取事项研究笔记(note)、管理 Ideas 灵感看板(add_idea/update_idea/promote_idea/delete_idea)、开关内置 RSS 源(source)、调整 Token 预算(budget)、调试触发一次主动研究(wake_now)及暂停/恢复/停止调度。闲聊不是委托。已授权的 Cron 可用 push_sync 投递摘要、export_since 导出增量。memory_read 读取清单、文件或 facts，memory_write 写入指定文件，inherit_memory 显式继承 default 快照。",
+    "仅在当前用户明确要求时操作主动研究系统：交办/暂停/恢复/完成/取消事项、读取事项研究笔记(note)、管理 Ideas 灵感看板(add_idea/update_idea/promote_idea/delete_idea)、管理与增删改 RSS 源(source/add_source/update_source/delete_source)、调整 Token 预算(budget)、调试触发一次主动研究(wake_now)及暂停/恢复/停止调度。闲聊不是委托。已授权的 Cron 可用 push_sync 投递摘要、export_since 导出增量。memory_read 读取清单、文件或 facts，memory_write 写入指定文件，inherit_memory 显式继承 default 快照。",
     {"action": {"type": "string", "enum": list(ACTIONS)},
-     **{k: {"type": "string"} for k in ("summary", "source", "content", "mode", "query")},
+     **{k: {"type": "string"} for k in ("summary", "source", "content", "mode", "query", "url")},
      **{k: {"type": ["number", "string"]} for k in ("since", "last_user_active_at")},
      "ack": {"type": "boolean"}, "limit": {"type": "integer"},
      "title": {"type": "string"}, "item_id": {"type": "integer"},
      "idea_id": {"type": "integer"}, "text": {"type": "string"}, "name": {"type": "string"},
-     "enabled": {"type": "boolean"}, "is_user_responsibility": {"type": "boolean"},
+     "enabled": {"type": "boolean"}, "high": {"type": "boolean"}, "broad": {"type": "boolean"},
+     "is_user_responsibility": {"type": "boolean"},
      **{k: {"type": "integer"} for k in ("cycle_tokens", "run_tokens", "reserve_tokens")},
      "deadline": {"type": "string", "description": "ISO 8601 with timezone"},
      **{name: {"type": "array", "items": {"type": "string"}}
-        for name in ("keywords", "tags", "rss_sources", "topics", "ideas", "memory_notes")}}, ["action"])
+        for name in ("keywords", "tags", "rss_sources", "exclude_keywords", "topics", "ideas", "memory_notes")}}, ["action"])
 
 
 def json_text(value):
@@ -123,9 +124,7 @@ def state(store, engine, now=None):
             **{k: board[k] for k in ("active", "waiting", "responsibilities")}, "active_limit": ACTIVE_LIMIT,
             "closed": store.closed_items(),
             "ideas": store.ideas(), "idea_limit": IDEA_LIMIT,
-            "sources": {r["name"]: {"enabled": bool(r["enabled"]), "pending": bool(r["pending"]),
-                                    "high": SOURCES[r["name"]].high, "last_poll": r["last_poll"]}
-                        for r in store.db.execute("SELECT * FROM feeds")},
+            "sources": engine.source_records(),
             "timers": timers, "digests": {k: read_digest(store, k) for k in ("interests", "knowledge")},
             "recent_runs": [{**dict(r), "targets": json.loads(r["targets"])} for r in store.db.execute(
                 """WITH recent AS (
@@ -210,6 +209,14 @@ def manage(store, engine, action, **args):
                                     deadline=deadline, keywords=args.get("keywords", ()),
                                     tags=args.get("tags", ()), rss_sources=args.get("rss_sources", ()))
         return {"assigned": item_id}
+    if action == "add_source":
+        keys = ("high", "broad", "exclude_keywords", "enabled")
+        return engine.add_source(args.get("name"), args.get("url"), **{k: args[k] for k in keys if k in args})
+    if action == "update_source":
+        keys = ("url", "high", "broad", "exclude_keywords", "enabled")
+        return engine.update_source(args.get("name"), **{k: args[k] for k in keys if k in args})
+    if action == "delete_source":
+        return engine.delete_source(args.get("name"))
     if action == "source":
         if not args.get("name") or not isinstance(args.get("enabled"), bool):
             raise ValueError("source requires name and enabled")
@@ -259,6 +266,21 @@ def control_arguments(parser):
     source = actions.add_parser("source", add_help=False)
     source.add_argument("name")
     source.add_argument("switch", choices=("on", "off"))
+    add_src = actions.add_parser("add-source", add_help=False)
+    add_src.add_argument("name")
+    add_src.add_argument("url")
+    add_src.add_argument("--high", action="store_true")
+    add_src.add_argument("--broad", action=argparse.BooleanOptionalAction, default=True)
+    add_src.add_argument("--exclude", dest="exclude_keywords", action="append", default=[])
+    add_src.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=True)
+    upd_src = actions.add_parser("update-source", add_help=False)
+    upd_src.add_argument("name")
+    upd_src.add_argument("--url")
+    upd_src.add_argument("--high", action=argparse.BooleanOptionalAction, default=None)
+    upd_src.add_argument("--broad", action=argparse.BooleanOptionalAction, default=None)
+    upd_src.add_argument("--exclude", dest="exclude_keywords", action="append", default=None)
+    upd_src.add_argument("--enabled", action=argparse.BooleanOptionalAction, default=None)
+    actions.add_parser("delete-source", add_help=False).add_argument("name")
     budget = actions.add_parser("budget", add_help=False)
     for key in ("cycle_tokens", "run_tokens", "reserve_tokens"):
         budget.add_argument(key, type=int)

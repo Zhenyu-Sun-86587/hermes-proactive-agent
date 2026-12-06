@@ -90,6 +90,7 @@ default 会话没有同步 Hook。首次初始化或手动继承时，插件递�
 
 | proactive_manage 动作 | REST | CLI 与用途 |
 |---|---|---|
+| `add_source` / `update_source` / `delete_source` | POST /sources · PATCH/DELETE /sources/{name} | add-source / update-source / delete-source；仅 default、REST 与 CLI 可增删改 RSS 地址与排除词（如 canary），proactive 运行时仅可开关已有源 |
 | push_sync | POST /sync-inbox | push-sync --summary 文本，可重复 --topic、--idea、--memory-note，可附 --last-user-active-at |
 | memory_read | GET /memory | memory-read 查看清单；--name facts 支持 --query、--since、--limit |
 | memory_write | PUT /memory/{name} | memory-write --name USER.md --content 文本 --mode append；支持 replace，以及 MEMORY.md、interests.md、knowledge.md |

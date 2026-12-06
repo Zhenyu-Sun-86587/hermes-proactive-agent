@@ -1,10 +1,16 @@
-"""Polling and parsing of the two built-in observation sources."""
+"""Polling and parsing of user-managed RSS/Atom observation sources."""
 
+import ipaddress
+import re
 from dataclasses import dataclass
 from http.client import HTTPException
 from time import time
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
+
+
+_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 @dataclass(frozen=True)
@@ -12,20 +18,84 @@ class Source:
     url: str
     high: bool = False
     broad: bool = False
-    skip_prerelease: bool = False
+    exclude_keywords: tuple[str, ...] = ()
 
 
 SOURCES = {
     "hacker-news": Source("https://news.ycombinator.com/rss", broad=True),
     "hermes-releases": Source("https://github.com/NousResearch/hermes-agent/releases.atom",
-                              high=True, skip_prerelease=True),
+                              high=True, exclude_keywords=("canary",)),
 }
 POLL_INTERVAL = 1800
 
 
+def validate_source_name(name):
+    if not isinstance(name, str):
+        raise ValueError("RSS 源名称必须是字符串")
+    cleaned = name.strip()
+    if not _NAME_RE.fullmatch(cleaned):
+        raise ValueError("RSS 源名称仅允许小写字母、数字、下划线或连字符（1~64 位）")
+    return cleaned
+
+
+def validate_feed_url(url):
+    if not isinstance(url, str):
+        raise ValueError("RSS 地址必须是字符串")
+    cleaned = url.strip()
+    if not cleaned or len(cleaned) > 2048 or any(ch.isspace() for ch in cleaned):
+        raise ValueError("请输入有效的 RSS URL（不超过 2048 字符且不含空白）")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("RSS 地址必须使用 http 或 https 协议")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("RSS 地址不允许包含用户名或密码")
+    host = parsed.hostname.lower()
+    if host in ("localhost", "0.0.0.0") or host.endswith((".localhost", ".local")):
+        raise ValueError("RSS URL 不能指向本机或内网地址")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local
+                           or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+        raise ValueError("RSS URL 不能指向私有或回环 IP")
+    return cleaned
+
+
+def normalize_excludes(words):
+    if words is None:
+        return ()
+    if not isinstance(words, (list, tuple)):
+        raise ValueError("exclude_keywords 必须是字符串列表")
+    result = []
+    seen = set()
+    for item in words:
+        if not isinstance(item, str):
+            raise ValueError("排除词必须是字符串")
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > 64:
+            raise ValueError("单个排除词不能超过 64 字符")
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(cleaned)
+        if len(result) > 32:
+            raise ValueError("排除词最多 32 个")
+    return tuple(result)
+
+
+def is_excluded(entry, exclude_keywords):
+    if not exclude_keywords:
+        return False
+    entry_id, title, link, summary = entry
+    haystack = f"{entry_id or ''} {title or ''} {link or ''} {summary or ''}".casefold()
+    return any(k.casefold() in haystack for k in exclude_keywords if k)
+
+
 def is_prerelease(entry):
-    entry_id, title, link, _ = entry
-    return "canary" in f"{entry_id or ''} {title or ''} {link or ''}".casefold()
+    return is_excluded(entry, ("canary",))
 
 
 def parse_feed(payload):
@@ -54,7 +124,7 @@ def fetch(url):
 def poll(engine, now=None, fetch_feed=fetch):
     """Reserve the poll slot first and recheck pause/source state at commit."""
     now = time() if now is None else now
-    for name, source in SOURCES.items():
+    for name, source in engine.sources().items():
         with engine.store.transaction() as db:
             if engine.store.get("paused", False):
                 return

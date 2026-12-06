@@ -681,3 +681,30 @@ def test_completed_exploration_notes_are_listed_and_readable(api, home):
         assert item not in {row["id"] for row in board["active"] + board["waiting"]}
         assert [(row["id"], row["goal"]) for row in board["closed"]] == [(item, "done")]
         assert "[finding] Saved source evidence" in api.get(f"items/{item}/note").json()["note"]
+
+
+def test_custom_rss_ports_only_for_default_and_dashboard_never_worker(api, home):
+    provision(home, "--yes")
+    res = api.post("sources", json={"name": "py-blog", "url": "https://blog.python.org/feeds/posts/default",
+                                    "broad": False, "high": True, "exclude_keywords": ["rc", "beta"]})
+    assert res.status_code == 200 and res.json()["name"] == "py-blog"
+    assert api.post("sources", json={"name": "ssrf", "url": "http://127.0.0.1/feed"}).status_code == 400
+    patched = api.patch("sources/py-blog", json={"exclude_keywords": ["canary"], "enabled": False})
+    assert patched.status_code == 200 and not patched.json()["enabled"] and patched.json()["exclude_keywords"] == ["canary"]
+    assert api.patch("sources/py-blog", json={}).status_code == 400
+    assert api.delete("sources/hermes-releases").json() == {"deleted": True, "name": "hermes-releases"}
+    assert api.delete("sources/hermes-releases").status_code == 404
+
+    # Default LLM tool proactive_manage exposes add_source / update_source / delete_source
+    ctx = SimpleNamespace(session_source=lambda: "cli", session_surface=lambda: "cli", fork_origin=lambda: "",
+                          in_delegated_child=lambda **kw: False, turn_origin=lambda: None, current_cron_execution=lambda: None)
+    manage = integration.tool_handler(ctx, "proactive_manage")
+    added = json.loads(manage({"action": "add_source", "name": "hn-extra", "url": "https://example.com/rss.xml"}))
+    assert added["name"] == "hn-extra"
+    deleted = json.loads(manage({"action": "delete_source", "name": "hn-extra"}))
+    assert deleted == {"deleted": True, "name": "hn-extra"}
+
+    # Worker tool proactive_work MUST NOT expose or permit RSS URL editing
+    enum_actions = tracks.WORK_SCHEMA["parameters"]["properties"]["action"]["enum"]
+    for verb in ("add_source", "update_source", "delete_source"):
+        assert verb not in enum_actions

@@ -92,6 +92,23 @@ class SchedulerAction(Body):
     action: Literal["pause", "resume", "stop", "tick", "wake_now"]
 
 
+class SourceCreate(Body):
+    name: str
+    url: str
+    high: bool = False
+    broad: bool = True
+    exclude_keywords: list[str] = []
+    enabled: bool = True
+
+
+class SourceUpdate(Body):
+    url: str | None = None
+    high: bool | None = None
+    broad: bool | None = None
+    exclude_keywords: list[str] | None = None
+    enabled: bool | None = None
+
+
 class SetupPolicy(TypedDict, total=False):
     timezone: str
     quiet_start: int
@@ -282,3 +299,21 @@ def export(since: str | None = None, ack: bool = False):
 @router.post("/inherit-memory")
 def inherit():
     return manage("inherit_memory")
+
+
+@router.post("/sources")
+def add_source(body: SourceCreate):
+    return manage("add_source", **body.model_dump())
+
+
+@router.patch("/sources/{name}")
+def update_source(name: str, body: SourceUpdate):
+    values = body.model_dump(exclude_unset=True)
+    if not values or any(value is None for value in values.values()):
+        raise ValueError("source fields must have values")
+    return manage("update_source", name=name, **values)
+
+
+@router.delete("/sources/{name}")
+def delete_source(name: str):
+    return manage("delete_source", name=name)

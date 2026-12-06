@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS items(
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     revision INTEGER NOT NULL DEFAULT 0,
+    stagnant_runs INTEGER NOT NULL DEFAULT 0,
     note TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS attention_idx ON items(goal, attention);
@@ -102,6 +103,12 @@ class Store:
         self.db.execute("PRAGMA foreign_keys=ON")
         if not self.has_tables("state", "items", "events", "ideas"):
             self.db.executescript(_SCHEMA)
+        cols = {row[1] for row in self.db.execute("PRAGMA table_info(items)")}
+        if "stagnant_runs" not in cols:
+            with self.transaction():
+                cols = {row[1] for row in self.db.execute("PRAGMA table_info(items)")}
+                if "stagnant_runs" not in cols:
+                    self.db.execute("ALTER TABLE items ADD COLUMN stagnant_runs INTEGER NOT NULL DEFAULT 0")
         self.scheduler_mode = None
 
     def has_tables(self, *names):
@@ -250,7 +257,7 @@ class Store:
                     return False
                 self.db.execute("UPDATE items SET attention='waiting',updated_at=? WHERE id=?", (now, weakest["id"]))
                 self.log("slot_released", {"id": weakest["id"], "for": item_id}, now)
-            self.db.execute("UPDATE items SET attention='active',updated_at=? WHERE id=?", (now, item_id))
+            self.db.execute("UPDATE items SET attention='active',stagnant_runs=0,updated_at=? WHERE id=?", (now, item_id))
             self.log("activated", {"id": item_id}, now)
             return True
 
@@ -270,7 +277,7 @@ class Store:
                 goal = {"cancel": "cancelled", "complete": "done"}.get(action, "open")
                 attention = "paused" if action == "pause_item" else "waiting"
                 self.db.execute("""
-                    UPDATE items SET goal=?,attention=?,revision=revision+1,updated_at=? WHERE id=?
+                    UPDATE items SET goal=?,attention=?,revision=revision+1,stagnant_runs=0,updated_at=? WHERE id=?
                 """, (goal, attention, now, item_id))
                 if action == "resume_item":
                     self.activate(item_id, now, user_requested=True)
