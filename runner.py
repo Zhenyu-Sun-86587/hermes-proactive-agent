@@ -27,8 +27,8 @@ def direct_send(ctx, store, engine, run_id, text, *, report_through=None):
             return False
         if outbox.deliver(store, engine, hermes_command, entry_id=entry, live_run=run_id):
             return True
-        status = store.db.execute("SELECT status FROM outbox WHERE id=?", (entry,)).fetchone()[0]
-        return "queued" if status == "pending" else False
+        row = store.db.execute("SELECT status FROM outbox WHERE id=?", (entry,)).fetchone()
+        return "queued" if row and row[0] == "pending" else False
 
 
 def execute(ctx, store):

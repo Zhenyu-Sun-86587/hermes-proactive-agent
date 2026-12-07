@@ -91,3 +91,64 @@ def test_quiet_delivery_survives_restart_and_obeys_route(tmp_path, monkeypatch):
         assert outbox.deliver(store, engine, list)
         assert not outbox.deliver(store, engine, list)
         assert len(sent) == 1 and sent[0][1] == "夜间发现"
+
+
+def test_outbox_spacing_expiry_cap_and_quota_release(tmp_path, monkeypatch):
+    from proactive_agent import control
+
+    t0 = 100_000.0
+    with Store(tmp_path) as store:
+        engine = Engine(store, Policy(quiet_start=0, quiet_end=0, max_messages=2), now=t0)
+        store.set("dry_run", False)
+        store.set("delivery_target", "telegram:123")
+        sent = []
+
+        def transport(args, *, input, **kwargs):
+            sent.append(input)
+            return SimpleNamespace(returncode=0, stdout='{"success":true}')
+
+        monkeypatch.setattr(outbox.subprocess, "run", transport)
+
+        # Queue 3 non-report exploration entries + 1 period report during quiet hours -> cap drops oldest exploration,
+        # preserves 2 newest exploration items AND preserves the period report.
+        with store.transaction():
+            outbox.enqueue(store, "r1", "exp-1", now=t0)
+            outbox.enqueue(store, "r2", "exp-2", now=t0 + 1)
+            outbox.enqueue(store, "r3", "exp-3", now=t0 + 2)
+            outbox.enqueue(store, "r4", "report-1", report_through=t0 + 3, now=t0 + 3)
+
+        remaining = [r["text"] for r in store.db.execute("SELECT text FROM outbox ORDER BY id")]
+        assert remaining == ["exp-2", "exp-3", "report-1"]
+        expired = [e for e in store.events_since(0) if e["kind"] == "delivery.expired"]
+        assert len(expired) == 1 and expired[0]["detail"]["reason"] == "queue_cap"
+
+        # 1st deliver prioritizes the period report at t0 + 10.
+        assert outbox.deliver(store, engine, list, now=t0 + 10)
+        assert sent == ["report-1"]
+
+        # Attempt immediate 2nd deliver within 30 min -> deferred by MIN_DELIVERY_INTERVAL.
+        assert not outbox.deliver(store, engine, list, now=t0 + 60)
+        st = control.state(store, engine, now=t0 + 60)
+        assert st["delivery"]["next_spacing_at"] == t0 + 10 + outbox.MIN_DELIVERY_INTERVAL
+        assert st["delivery"]["queue"] == {"pending": 2}
+        assert st["delivery"]["next_quota_release_at"] is None
+
+        # After 30 min spacing, 2nd deliver sends exp-2 and reaches max_messages=2 quota.
+        t_second = t0 + 10 + outbox.MIN_DELIVERY_INTERVAL
+        assert outbox.deliver(store, engine, list, now=t_second)
+        assert sent == ["report-1", "exp-2"]
+        st2 = control.state(store, engine, now=t_second + 5)
+        assert st2["delivery"]["sent_last_24h"] == 2
+        assert st2["delivery"]["next_quota_release_at"] == (t0 + 10) + 86400
+
+        # Expire stale (>12h) non-report item on deliver(), while keeping stale period reports alive.
+        with store.transaction():
+            outbox.enqueue(store, "r5", "report-2", report_through=t_second + 10, now=t_second + 10)
+        t_late = t0 + 24 * 3600 + 20  # >12h after t0+2 (exp-3), and quota released
+        assert outbox.deliver(store, engine, list, now=t_late)
+        assert sent[-1] == "report-2"
+        assert store.db.execute("SELECT count(*) FROM outbox WHERE status='pending'").fetchone()[0] == 0
+        assert any(
+            e["kind"] == "delivery.expired" and e["detail"]["reason"] == "stale"
+            for e in store.events_since(0)
+        )

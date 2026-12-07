@@ -7,6 +7,11 @@ from contextlib import contextmanager
 from time import time
 
 
+MIN_DELIVERY_INTERVAL = 30 * 60
+STALE_OUTBOX_TTL = 12 * 3600
+MAX_PENDING_NON_REPORT = 2
+
+
 @contextmanager
 def delivery_lock(store):
     with (store.data_dir / "delivery.lock").open("a") as lock:
@@ -18,7 +23,20 @@ def delivery_lock(store):
             yield True
 
 
-def enqueue(store, run_id, text, report_through=None):
+def prune_expired(store, now):
+    """Expire stale non-report pending items so old exploration updates are not delivered cold."""
+    cutoff = now - STALE_OUTBOX_TTL
+    stale = store.db.execute(
+        "SELECT id, run_id FROM outbox WHERE status='pending' AND report_through IS NULL AND created_at<?",
+        (cutoff,),
+    ).fetchall()
+    for r in stale:
+        store.db.execute("DELETE FROM outbox WHERE id=?", (r["id"],))
+        store.log("delivery.expired", {"run": r["run_id"], "id": r["id"], "reason": "stale"}, now)
+    return len(stale)
+
+
+def enqueue(store, run_id, text, report_through=None, *, now=None):
     """Queue only on a live, bound route. Caller owns the store transaction."""
     target = store.get("delivery_target")
     if store.get("dry_run", True) or not target:
@@ -30,29 +48,44 @@ def enqueue(store, run_id, text, report_through=None):
     digest = hashlib.sha256(text.strip().encode()).hexdigest()
     if digest in store.get("delivery_hashes", []):
         return None
-    now = time()
+    now = time() if now is None else now
+    prune_expired(store, now)
     row = store.db.execute("""
         INSERT INTO outbox(run_id,target,digest,text,report_through,created_at,retry_at)
         VALUES(?,?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING RETURNING id
     """, (run_id, target, digest, text, report_through, now, now)).fetchone()
     if row:
         store.log("delivery.queued", {"run": run_id, "id": row["id"]}, now)
+        if report_through is None:
+            overflow = store.db.execute(
+                "SELECT id, run_id FROM outbox WHERE status='pending' AND target=? AND report_through IS NULL "
+                "ORDER BY id DESC LIMIT -1 OFFSET ?",
+                (target, MAX_PENDING_NON_REPORT),
+            ).fetchall()
+            for old in overflow:
+                store.db.execute("DELETE FROM outbox WHERE id=?", (old["id"],))
+                store.log("delivery.expired", {"run": old["run_id"], "id": old["id"], "reason": "queue_cap"}, now)
         return row["id"]
     return None
 
 
-def deliver(store, engine, command, *, entry_id=None, live_run=None):
+def deliver(store, engine, command, *, entry_id=None, live_run=None, now=None):
     """Send one due entry under the delivery lock, with the receipt committed atomically."""
+    explicit_now = now is not None
+    now = time() if now is None else now
     with store.transaction():
-        now = time()
         store.db.execute("UPDATE outbox SET status='uncertain' WHERE status='sending'")
+        prune_expired(store, now)
         target = store.get("delivery_target")
         if (not target or store.get("dry_run", True) or not engine.can_send(now)
                 or (live_run is not None and not engine.is_current(live_run, now))):
             return False
+        last_sent = store.db.execute("SELECT max(at) FROM deliveries").fetchone()[0]
+        if last_sent is not None and now - last_sent < MIN_DELIVERY_INTERVAL:
+            return False
         row = store.db.execute("""
             SELECT * FROM outbox WHERE status='pending' AND target=? AND retry_at<=?
-            AND id=coalesce(?,id) ORDER BY id LIMIT 1
+            AND id=coalesce(?,id) ORDER BY (report_through IS NULL), id LIMIT 1
         """, (target, now, entry_id)).fetchone()
         if not row:
             return False
@@ -71,21 +104,22 @@ def deliver(store, engine, command, *, entry_id=None, live_run=None):
         receipt = {}
 
     with store.transaction():
+        done_at = now if explicit_now else time()
         if receipt.get("success") is not True or receipt.get("skipped"):
             # A missing receipt can mean the transport sent successfully before its
             # process died. Keep that entry visible and avoid an automatic duplicate.
             status = "pending" if receipt.get("success") is False else "uncertain"
             delay = min(3600, 60 * 2 ** min(6, row["attempts"]))
             store.db.execute("UPDATE outbox SET status=?,retry_at=? WHERE id=?",
-                             (status, time() + delay, row["id"]))
-            store.log("delivery.failed", {"run": row["run_id"], "id": row["id"], "status": status})
+                             (status, done_at + delay, row["id"]))
+            store.log("delivery.failed", {"run": row["run_id"], "id": row["id"], "status": status}, done_at)
             return False
-        engine.mark_sent()
+        engine.mark_sent(now if explicit_now else None)
         if row["report_through"] is not None:
             store.set("last_report_at", max(store.get("last_report_at", 0) or 0, row["report_through"]))
         receipts = store.get("delivery_hashes", [])
         store.set("delivery_hashes", (receipts + [row["digest"]])[-25:])
         store.db.execute("DELETE FROM outbox WHERE id=?", (row["id"],))
         store.log("delivery.sent", {"run": row["run_id"], "target": target, "hash": row["digest"],
-                                    "mirrored": bool(receipt.get("mirrored"))})
+                                    "mirrored": bool(receipt.get("mirrored"))}, done_at)
     return True

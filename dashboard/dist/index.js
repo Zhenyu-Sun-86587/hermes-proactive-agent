@@ -17,6 +17,7 @@
   // This view is shipped in both entry files because each host loads one script.
   const count = value => Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 1 });
   const stamp = value => value == null ? '—' : new Date(value * 1000).toLocaleString('zh-CN', { hour12: false });
+  const shortTime = value => value == null ? '—' : new Date(value * 1000).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
   const tags = value => [...new Set(value.split(/[,，]/).map(s => s.trim()).filter(Boolean))];
   const clamp = n => Math.max(0, Math.min(100, n));
   const area = (cls, ...children) => h('div', { className: cls }, ...children);
@@ -116,6 +117,13 @@
     const { runtime, budget, schedule, delivery } = data;
     const status = runtime.paused ? '已暂停' : runtime.running_run_id ? '执行中' :
       runtime.gateway_loop_active ? '待评估' : '等待心跳';
+    const pending = delivery.queue?.pending || 0;
+    const uncertain = (delivery.queue?.uncertain || 0) + (delivery.queue?.sending || 0);
+    const queueParts = [];
+    if (pending > 0) queueParts.push('待发队列 ' + pending + ' 条');
+    if (uncertain > 0) queueParts.push('待确认 ' + uncertain + ' 条');
+    if (delivery.next_quota_release_at != null) queueParts.push('下次释放 ' + shortTime(delivery.next_quota_release_at));
+    else if (pending > 0 && delivery.next_spacing_at != null) queueParts.push('间隔至 ' + shortTime(delivery.next_spacing_at));
     return area('pa-overview',
       area('pa-summary',
         area('pa-stat', muted('预计下次运行'), h('strong', null,
@@ -126,7 +134,8 @@
           area('pa-bar', h('i', { style: { width: clamp(100 * budget.spent / (budget.cycle_tokens || 1)) + '%' } }))),
         area('pa-stat', muted('推送状态'), h('strong', null, delivery.dry_run ? '观察模式' : '真实推送'),
           muted(delivery.delivery_target || '尚未绑定目标'),
-          muted('最近 24 小时 · ' + delivery.sent_last_24h + ' / ' + delivery.max_messages + ' 条')),
+          muted('最近 24 小时 · ' + delivery.sent_last_24h + ' / ' + delivery.max_messages + ' 条'),
+          queueParts.length > 0 && muted(queueParts.join(' · '))),
         area('pa-stat', muted('运行状态'), h('strong', { className: 'pa-status ' + (runtime.paused || !runtime.gateway_loop_active ? 'warn' : 'good') }, status),
           muted(runtime.gateway_loop_active ? 'Gateway 心跳活跃' : 'Gateway 心跳未活跃'),
           muted(runtime.quiet_active ? '当前为勿扰时段' : '当前可调度'), runtime.running_run_id && muted(runtime.running_run_id))),
@@ -466,7 +475,8 @@
         muted('待发送 ' + (delivery.queue?.pending || 0) + ' · 回执待确认 ' +
           ((delivery.queue?.uncertain || 0) + (delivery.queue?.sending || 0))),
         badge(delivery.can_send ? '允许发送' : '暂不可发送', delivery.can_send ? 'good' : 'warn'),
-        muted('最近 24h 已发 ' + delivery.sent_last_24h + ' / ' + delivery.max_messages)),
+        muted('最近 24h 已发 ' + delivery.sent_last_24h + ' / ' + delivery.max_messages),
+        delivery.next_quota_release_at != null && muted('下次释放 ' + shortTime(delivery.next_quota_release_at))),
       h('p', null, '当前目标（' + delivery.channel_source + '） · ' + (delivery.delivery_target || '尚未选择')),
       area('pa-actions', button(delivery.dry_run ? '切换为真实推送' : '切换为观察模式',
         () => save({ delivery: { dry_run: !delivery.dry_run } }))),

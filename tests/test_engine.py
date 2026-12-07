@@ -94,7 +94,7 @@ def test_rss_baseline_and_pulse_and_high_signal_merge(engine):
     new = [feed_entry("old", "baseline"), feed_entry("new", "today")]
     e.ingest(regular, new, 1)
     e.ingest(regular, new, 1)
-    assert e.snapshot(1)["pressure"]["curiosity"]["phasic"] == 20
+    assert e.snapshot(1)["pressure"]["curiosity"]["phasic"] == 3
     assert e.tick(1, draw=1) is None
     item = e.store.create_item("release", rss_sources=[high], now=1)
     due = 2*HOUR + 2
@@ -466,7 +466,7 @@ def test_broad_feed_requires_keyword_hit_and_releases_skip_canary(engine):
     engine.ingest("hacker-news", [feed_entry("hn-0", "baseline"), feed_entry("hn-1", "unrelated show hn")], 1)
     assert engine.store.item(item)["phasic"] == 0
     assert engine.store.item(no_kw)["phasic"] == 0
-    assert engine.snapshot(1)["pressure"]["curiosity"]["phasic"] == 20
+    assert engine.snapshot(1)["pressure"]["curiosity"]["phasic"] == 3
     engine.ingest("hacker-news", [feed_entry("hn-0", "baseline"), feed_entry("hn-1", "unrelated show hn"),
                                   feed_entry("hn-2", "esp32 boot analysis")], 2)
     assert engine.store.item(item)["phasic"] == 20
@@ -563,3 +563,22 @@ def test_stagnant_exploration_auto_demotes_without_affecting_responsibilities(en
     run4 = e.tick(6 * HOUR + 50)
     e.finish(run4.id, {str(duty_id): "satisfied"}, 6 * HOUR + 51)
     assert e.store.item(duty_id)["attention"] == "active" and e.store.item(duty_id)["backoff"] == 1
+
+
+def test_broad_rss_curiosity_throttled_and_capped(engine):
+    e = engine
+    e.ingest("hacker-news", [feed_entry("hn-base", "baseline")], 0)
+    e.ingest("hermes-releases", [feed_entry("rel-base", "v0.1.0")], 0)
+    batch1 = [feed_entry("hn-base", "baseline")] + [feed_entry(f"hn-a-{i}", f"post {i}") for i in range(10)]
+    e.ingest("hacker-news", batch1, 1)
+    assert e.snapshot(1)["pressure"]["curiosity"]["phasic"] == 8
+
+    for step in range(2, 10):
+        batch = batch1 + [feed_entry(f"hn-b-{step}-{i}", f"extra {step}-{i}") for i in range(5)]
+        e.ingest("hacker-news", batch, step)
+        batch1 = batch
+    assert e.snapshot(9)["pressure"]["curiosity"]["phasic"] == 45
+
+    # Dedicated (broad=False) unmatched feed entries still pulse +20 and can exceed 45.
+    e.ingest("hermes-releases", [feed_entry("rel-base", "v0.1.0"), feed_entry("rel-1", "v0.2.0")], 9)
+    assert e.snapshot(9)["pressure"]["curiosity"]["phasic"] == 65

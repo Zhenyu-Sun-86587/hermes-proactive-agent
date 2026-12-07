@@ -52,7 +52,9 @@ STATE = {
                                     "last_poll": None, "pending": False}},
     "delivery": {
         "channel_source": "default", "delivery_target": "telegram:123", "dry_run": True,
-        "can_send": True, "sent_last_24h": 1, "max_messages": 3, "available_targets": ["telegram:123", "test:456"],
+        "can_send": True, "sent_last_24h": 1, "max_messages": 3,
+        "next_quota_release_at": 1800003600, "next_spacing_at": None, "queue": {"pending": 2},
+        "available_targets": ["telegram:123", "test:456"],
     },
     "timers": [{"id": 1, "at_time": 1800004000, "purpose": "复查项目", "item_id": 1}],
     "digests": {"interests": "兴趣样本", "knowledge": "知识样本"},
@@ -290,6 +292,8 @@ async function main() {
   assert.equal(nodes('button').filter(n => n.props['aria-current'] === 'page')[0].children[0], '概览与压力');
   includes('Gateway 心跳活跃');
   includes('12,400 / 500,000');
+  includes('待发队列 2 条');
+  includes('下次释放 ');
   includes('run-41');
   assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('好奇探索') && content(n).includes('向外 · 看世界与 RSS')));
   assert.ok(nodes('div').some(n => n.props.className === 'pa-pool' && content(n).includes('内省联结') && content(n).includes('向内 · 跨笔记与灵感碰撞')));

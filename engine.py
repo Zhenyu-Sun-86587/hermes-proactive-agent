@@ -20,6 +20,9 @@ LEASE = 30 * 60
 MAX_TURNS = 50
 RUN_SECONDS = 900
 HALF_LIFE = 3 * HOUR
+BROAD_RSS_PULSE = 3.0
+BROAD_RSS_INGEST_CAP = 8.0
+BROAD_RSS_PHASIC_CAP = 45.0
 LABELS = {"satisfied", "momentum", "no_progress", "blocked"}
 MOTIVES = ("curiosity", "reflection", "anticipation", "care")
 
@@ -356,7 +359,7 @@ class Engine:
                 return True
         return False
 
-    def _pulse(self, text, source, amount, now, *, paused=False):
+    def _pulse(self, text, source, amount, now, *, paused=False, curiosity_budget=None):
         matched = []
         has_open_match = False
         folded = text.casefold()
@@ -378,7 +381,7 @@ class Engine:
             if r["attention"] == "active" or self.store.activate(r["id"], now):
                 matched.append(r["id"])
         if paused or self.policy.mode == "heartbeat":
-            return
+            return 0.0
         if len(matched) > 1:
             # A later promotion can displace an earlier match from the active pool.
             active = self.db.execute("SELECT id FROM items WHERE goal='open' AND attention='active'")
@@ -390,7 +393,17 @@ class Engine:
             self.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 "
                             "WHERE name='anticipation'", (4 if has_open_match else 10,))
         if source and not matched:
+            if is_broad:
+                delta = BROAD_RSS_PULSE if curiosity_budget is None else min(BROAD_RSS_PULSE, max(0.0, curiosity_budget))
+                if delta > 0:
+                    self.db.execute(
+                        "UPDATE motives SET phasic=CASE WHEN phasic>=? THEN phasic ELSE min(?,phasic+?*backoff) END, "
+                        "waiting=0 WHERE name='curiosity'",
+                        (BROAD_RSS_PHASIC_CAP, BROAD_RSS_PHASIC_CAP, delta),
+                    )
+                return delta
             self.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 WHERE name='curiosity'", (amount,))
+        return 0.0
 
     def chat(self, text, now=None):
         now = timestamp(now)
@@ -498,6 +511,7 @@ class Engine:
             is_high = bool(feed["high"])
             self._advance(now)
             baseline = feed["baseline"] and feed["observed"] >= self.store.get("resumed_at", 0)
+            broad_budget = BROAD_RSS_INGEST_CAP
             new = 0
             for entry_id, title, link, summary in entries:
                 if not entry_id or is_excluded((entry_id, title, link, summary), excludes):
@@ -509,7 +523,9 @@ class Engine:
                 if inserted:
                     new += 1
                     if baseline:
-                        self._pulse(title + " " + summary[:2048], name, 20.0, now)
+                        used = self._pulse(title + " " + summary[:2048], name, 20.0, now, curiosity_budget=broad_budget)
+                        if used:
+                            broad_budget = max(0.0, broad_budget - used)
                 elif summary:
                     # Refresh entries cached before Atom content was ingested, without a second pulse.
                     self.db.execute("UPDATE feed_entries SET summary=? WHERE source=? AND entry_id=? AND summary=''",

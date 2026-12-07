@@ -6,7 +6,7 @@ from dataclasses import asdict
 from datetime import datetime
 from time import time
 
-from . import setup, memory_sync
+from . import setup, memory_sync, outbox
 from .store import ACTIVE_LIMIT, IDEA_LIMIT
 
 
@@ -105,6 +105,29 @@ def state(store, engine, now=None):
                     for key, p in snap["pressure"].items()}
         target = store.get("delivery_target")
         sent = store.db.execute("SELECT count(*) FROM deliveries WHERE at>?", (now - 86400,)).fetchone()[0]
+        next_quota_release_at = None
+        if engine.policy.max_messages > 0 and sent >= engine.policy.max_messages:
+            oldest = store.db.execute(
+                "SELECT at FROM deliveries WHERE at>? ORDER BY at ASC LIMIT 1 OFFSET ?",
+                (now - 86400, sent - engine.policy.max_messages),
+            ).fetchone()
+            if oldest:
+                next_quota_release_at = oldest[0] + 86400
+        last_sent = store.db.execute("SELECT max(at) FROM deliveries").fetchone()[0]
+        next_spacing_at = (
+            last_sent + outbox.MIN_DELIVERY_INTERVAL
+            if last_sent is not None and now - last_sent < outbox.MIN_DELIVERY_INTERVAL
+            else None
+        )
+        queue = {
+            r["status"]: r["count"]
+            for r in store.db.execute(
+                "SELECT status, count(*) AS count FROM outbox "
+                "WHERE target=? AND NOT (status='pending' AND report_through IS NULL AND created_at<?) "
+                "GROUP BY status",
+                (target, now - outbox.STALE_OUTBOX_TTL),
+            )
+        }
         return {
             "setup": {"initialized": store.get("initialized", False), "worker_profile": setup.WORKER,
                       **setup.default_route_info(store.data_dir.parents[1])},
@@ -117,9 +140,10 @@ def state(store, engine, now=None):
             "delivery": {"channel_source": "default", "delivery_target": target,
                          "dry_run": store.get("dry_run", True), "can_send": bool(target and engine.can_send(now)),
                          "sent_last_24h": sent, "max_messages": engine.policy.max_messages,
+                         "next_quota_release_at": next_quota_release_at,
+                         "next_spacing_at": next_spacing_at,
                          "available_targets": setup.targets(store.data_dir.parents[1]),
-                         "queue": {r["status"]: r["count"] for r in store.db.execute(
-                            "SELECT status,count(*) AS count FROM outbox WHERE target=? GROUP BY status", (target,))}},
+                         "queue": queue},
             "budget": snap["budget"], "policy": asdict(engine.policy), "pressure": pressure,
             **{k: board[k] for k in ("active", "waiting", "responsibilities")}, "active_limit": ACTIVE_LIMIT,
             "closed": store.closed_items(),

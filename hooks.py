@@ -19,6 +19,32 @@ RUN_HEADER = re.compile(r"PROACTIVE_RUN ([0-9a-f]{32})(?:\n|$)")
 NATIVE_WIRES = {"chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse"}
 DEEPSEEK_ANTHROPIC = "https://api.deepseek.com/anthropic"
 STOP_MESSAGE = "Proactive session stopped by its control or token budget."
+_REJECTED_STATUSES = {400, 401, 402, 403, 404, 422, 429}
+_REJECTED_CLASS_NAMES = {
+    "ratelimiterror": 429,
+    "authenticationerror": 401,
+    "permissiondeniederror": 403,
+    "badrequesterror": 400,
+    "unprocessableentityerror": 422,
+}
+
+
+def _rejection_status(exc):
+    """Unwrap Hermes middleware wrappers to spot definitive pre-execution 4xx provider refusals."""
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        status = getattr(cur, "status_code", None)
+        if status is None:
+            status = getattr(getattr(cur, "response", None), "status_code", None)
+        if status is None:
+            status = _REJECTED_CLASS_NAMES.get(type(cur).__name__.lower())
+        if status in _REJECTED_STATUSES:
+            return status
+        nxt = getattr(cur, "original", None)
+        cur = nxt if isinstance(nxt, BaseException) else getattr(cur, "__cause__", None)
+    return None
 
 
 def _agent_provider(name, url):
@@ -363,13 +389,10 @@ def register(ctx):
         try:
             response = next_call(body)
         except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            if status is None:
-                status = getattr(getattr(exc, "response", None), "status_code", None)
             # Release pre-reservation only on explicit provider rejection (0 tokens billed),
             # e.g. 429/401/402/403 before Hermes falls back to another provider with the same request_id.
             # Ambiguous timeouts/disconnects still keep the reservation to prevent hidden overspend.
-            if status in (400, 401, 402, 403, 404, 422, 429):
+            if _rejection_status(exc) is not None:
                 with worker_store(ctx) as store:
                     engine = Engine(store, policy(store))
                     with store.transaction():

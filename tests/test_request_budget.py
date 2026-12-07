@@ -338,3 +338,34 @@ def test_explicit_provider_rejection_releases_reservation_before_fallback(callba
     assert tuple(engine.db.execute("SELECT spent,reserved FROM runs WHERE id=?", (run.id,)).fetchone()) == (120, 0)
     assert [r[0] for r in engine.db.execute("SELECT settled FROM api_attempts WHERE run_id=? ORDER BY id",
                                             (run.id,))] == [1, 1]
+
+
+def test_wrapped_downstream_rate_limit_releases_reservation_before_fallback(callbacks):
+    handles, engine, run = callbacks
+    args = dict(request={"messages": [{"role": "user", "content": "hello"}]},
+                api_mode="codex_responses", session_id="worker-session", api_request_id="wrapped-req")
+
+    class RateLimitError(Exception):
+        pass
+
+    class WrappedDownstream(Exception):
+        def __init__(self, original):
+            super().__init__(str(original))
+            self.original = original
+
+    def reject_rate_limit(_):
+        raise WrappedDownstream(RateLimitError("HTTP 429: The usage limit has been reached"))
+
+    with pytest.raises(WrappedDownstream):
+        handles["llm_execution"](next_call=reject_rate_limit, **args)
+    assert tuple(engine.db.execute("SELECT spent,reserved FROM runs WHERE id=?", (run.id,)).fetchone()) == (0, 0)
+    assert [r[0] for r in engine.db.execute("SELECT settled FROM api_attempts WHERE run_id=?", (run.id,))] == [1]
+
+    # Ambiguous TimeoutError wrapped the same way must still keep its reservation.
+    def reject_timeout(_):
+        raise WrappedDownstream(TimeoutError("timed out"))
+
+    with pytest.raises(WrappedDownstream):
+        handles["llm_execution"](next_call=reject_timeout, **{**args, "api_request_id": "wrapped-timeout"})
+    spent, reserved = engine.db.execute("SELECT spent,reserved FROM runs WHERE id=?", (run.id,)).fetchone()
+    assert reserved > 0 and spent == reserved
