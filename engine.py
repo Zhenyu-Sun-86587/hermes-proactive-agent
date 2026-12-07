@@ -21,8 +21,9 @@ MAX_TURNS = 50
 RUN_SECONDS = 900
 HALF_LIFE = 3 * HOUR
 BROAD_RSS_PULSE = 3.0
-BROAD_RSS_INGEST_CAP = 8.0
-BROAD_RSS_PHASIC_CAP = 45.0
+BROAD_RSS_INGEST_CAP = 6.0
+BROAD_RSS_PHASIC_CAP = 28.0
+MOTIVE_BACKOFF_RECOVERY_TAU = 12 * HOUR
 LABELS = {"satisfied", "momentum", "no_progress", "blocked"}
 MOTIVES = ("curiosity", "reflection", "anticipation", "care")
 
@@ -200,12 +201,15 @@ class Engine:
         count = self.db.execute("SELECT count(*) FROM deliveries WHERE at>?", (now - DAY,)).fetchone()[0]
         return not self.store.get("paused", False) and not self._quiet(now) and count < self.policy.max_messages
 
-    def mark_sent(self, now=None):
+    def mark_sent(self, now=None, *, reset_care=True):
         now = timestamp(now)
         with self.store.transaction():
             self._advance(now)
             self.db.execute("INSERT INTO deliveries VALUES(?)", (now,))
-            self.db.execute("UPDATE motives SET tonic=0,phasic=0,backoff=1,waiting=0 WHERE name='care'")
+            if reset_care:
+                self.db.execute("UPDATE motives SET tonic=0,phasic=0,backoff=1,waiting=0 WHERE name='care'")
+            else:
+                self.db.execute("UPDATE motives SET tonic=tonic*0.65,phasic=phasic*0.5 WHERE name='care'")
             self.record_pressure(now, force=True)
 
     def _active(self):
@@ -326,8 +330,14 @@ class Engine:
 
         chat_at = self.store.get("last_chat")
         last_chat = self.store.get("origin") if chat_at is None else chat_at
+        dt_wall = max(0, now - start)
         for r in self.db.execute("SELECT * FROM motives WHERE waiting=0").fetchall():
-            k = pace * r["backoff"]
+            backoff = r["backoff"]
+            if backoff < 1.0 and dt_wall > 0:
+                backoff = 1.0 - (1.0 - backoff) * math.exp(-dt_wall / MOTIVE_BACKOFF_RECOVERY_TAU)
+                if backoff > 0.995:
+                    backoff = 1.0
+            k = pace * backoff
             if r["name"] == "care":
                 dt = max(0, now - start)
                 tonic = 68 + (r["tonic"] - 68) * math.exp(-k * exploratory * dt / DAY)
@@ -336,18 +346,23 @@ class Engine:
             elif r["name"] == "reflection":
                 dt = max(0, now - max(start, last_chat + 30 * 60))
                 if not dt or not self._has_reflection_material():
+                    if backoff != r["backoff"]:
+                        self.db.execute("UPDATE motives SET backoff=? WHERE name=?", (backoff, r["name"]))
                     continue
                 tonic = 60 + (r["tonic"] - 60) * math.exp(-k * exploratory * dt / (28 * HOUR))
             elif r["name"] == "anticipation":
                 if chat_at is None:
+                    if backoff != r["backoff"]:
+                        self.db.execute("UPDATE motives SET backoff=? WHERE name=?", (backoff, r["name"]))
                     continue
-                dt = max(0, min(now, chat_at + DAY) - max(start, chat_at + 15 * 60))
+                dt_fast = max(0, min(now, chat_at + DAY) - max(start, chat_at + 15 * 60))
+                dt_slow = max(0, min(now, chat_at + 3 * DAY) - max(start, chat_at + DAY))
                 rate = k * (0.65 if urgent else 1.0)
-                tonic = 72 + (r["tonic"] - 72) * math.exp(-rate * dt / (12 * HOUR))
+                tonic = 72 + (r["tonic"] - 72) * math.exp(-rate * (dt_fast / (12 * HOUR) + dt_slow / (48 * HOUR)))
             else:
                 undisturbed = max(0, now - max(start, last_chat + 15 * 60))
                 tonic = 65 + (r["tonic"] - 65) * math.exp(-k * exploratory * undisturbed / (24 * HOUR))
-            self.db.execute("UPDATE motives SET tonic=? WHERE name=?", (tonic, r["name"]))
+            self.db.execute("UPDATE motives SET tonic=?,backoff=? WHERE name=?", (tonic, backoff, r["name"]))
 
     def _has_reflection_material(self):
         if self.db.execute("SELECT EXISTS(SELECT 1 FROM items WHERE goal='open') "
@@ -753,6 +768,27 @@ class Engine:
             self.record_pressure(now, wake=run is not None)
             return run
 
+    def _pick_pressure_target(self, scores):
+        recent = [
+            json.loads(r["targets"])[0]
+            for r in self.db.execute(
+                "SELECT targets FROM runs WHERE track='foreground' ORDER BY started DESC, rowid DESC LIMIT 2"
+            )
+            if json.loads(r["targets"])
+        ]
+
+        def effective(key):
+            total = scores[key]
+            if key not in MOTIVES or total >= 100:
+                return total
+            if len(recent) >= 2 and recent[0] == key and recent[1] == key:
+                return total * 0.55
+            if recent and recent[0] == key:
+                return total * 0.70
+            return total
+
+        return max(scores, key=lambda k: (effective(k), scores[k]))
+
     def _tick(self, now, housekeeping_due, draw, *, force=False):
         now = timestamp(now)
         with self.store.transaction():
@@ -832,12 +868,12 @@ class Engine:
                     pressure_reason = "pressure"
                 if fires:
                     reasons.append(pressure_reason)
-                    if ordered:
-                        targets.append(ordered[0])
+                    if scores:
+                        targets.append(self._pick_pressure_target(scores))
             if not reasons:
                 return None
-            if not targets and ordered:
-                targets.append(ordered[0])
+            if not targets and scores:
+                targets.append(self._pick_pressure_target(scores))
             self.db.execute("DELETE FROM timers WHERE at_time<=?", (now,))
             self.db.execute("UPDATE feeds SET pending=0 WHERE pending=1")
             run = self._admit("foreground", reasons, list(dict.fromkeys(targets)), now, limit)

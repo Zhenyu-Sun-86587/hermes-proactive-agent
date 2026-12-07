@@ -114,7 +114,12 @@ def deliver(store, engine, command, *, entry_id=None, live_run=None, now=None):
                              (status, done_at + delay, row["id"]))
             store.log("delivery.failed", {"run": row["run_id"], "id": row["id"], "status": status}, done_at)
             return False
-        engine.mark_sent(now if explicit_now else None)
+        is_care = False
+        if row["report_through"] is None:
+            run_row = store.db.execute("SELECT targets FROM runs WHERE id=?", (row["run_id"],)).fetchone()
+            if run_row:
+                is_care = "care" in json.loads(run_row["targets"])
+        engine.mark_sent(now if explicit_now else None, reset_care=is_care)
         if row["report_through"] is not None:
             store.set("last_report_at", max(store.get("last_report_at", 0) or 0, row["report_through"]))
         receipts = store.get("delivery_hashes", [])

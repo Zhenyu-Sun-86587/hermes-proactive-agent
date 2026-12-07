@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from proactive_agent import outbox, runner
 from proactive_agent.engine import Engine, Policy
 from proactive_agent.store import Store
@@ -53,7 +55,7 @@ def test_report_watermark_covers_only_logs_read_before_successful_delivery(tmp_p
             return SimpleNamespace(returncode=0, stdout=json.dumps({"success": success, "mirrored": True}))
         monkeypatch.setattr(runner.subprocess, "run", transport)
         send = lambda: runner.direct_send(ctx, store, engine, run.id, "period report", report_through=4)
-        store.db.execute("UPDATE motives SET backoff=.5,waiting=1 WHERE name='care'")
+        store.db.execute("UPDATE motives SET tonic=40,phasic=10,backoff=.5,waiting=0 WHERE name='care'")
         care = "SELECT tonic,phasic,backoff,waiting FROM motives WHERE name='care'"
         before = tuple(store.db.execute(care).fetchone())
         assert send() == "queued"
@@ -61,7 +63,11 @@ def test_report_watermark_covers_only_logs_read_before_successful_delivery(tmp_p
         assert _coverage(store, store.get("last_report_at"), 4)["counts"] == {"item_created": 1}
         store.db.execute("UPDATE outbox SET retry_at=0")
         assert outbox.deliver(store, engine, runner.hermes_command)
-        assert tuple(store.db.execute(care).fetchone()) == (0, 0, 1, 0)
+        after = tuple(store.db.execute(care).fetchone())
+        assert after[0] == pytest.approx(26.0, abs=0.1)
+        assert after[1] == pytest.approx(5.0, abs=0.1)
+        assert after[2] == pytest.approx(0.5, abs=0.01)
+        assert after[3] == 0
         assert store.get("last_report_at") == 4
         assert _coverage(store, store.get("last_report_at"), 6)["counts"] == {"note_appended": 1}
 
@@ -152,3 +158,39 @@ def test_outbox_spacing_expiry_cap_and_quota_release(tmp_path, monkeypatch):
             e["kind"] == "delivery.expired" and e["detail"]["reason"] == "stale"
             for e in store.events_since(0)
         )
+
+
+def test_care_delivery_resets_care_while_curiosity_only_attenuates(tmp_path, monkeypatch):
+    t0 = 200_000.0
+    with Store(tmp_path) as store:
+        engine = Engine(store, Policy(quiet_start=0, quiet_end=0, max_messages=5), now=t0)
+        store.set("dry_run", False)
+        store.set("delivery_target", "telegram:123")
+        monkeypatch.setattr(outbox.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout='{"success":true}'))
+
+        engine.db.execute("UPDATE motives SET tonic=60,phasic=0 WHERE name='curiosity'")
+        run_cur = engine.tick(t0 + 1, draw=0)
+        assert run_cur.targets == ["curiosity"]
+        with store.transaction():
+            outbox.enqueue(store, run_cur.id, "curiosity brief", now=t0 + 2)
+        engine.finish(run_cur.id, {"curiosity": "satisfied"}, t0 + 3)
+
+        # Deliver curiosity message: care attenuates (tonic*0.65, phasic*0.5), NOT wiped to 0.
+        engine.db.execute("UPDATE motives SET tonic=40,phasic=10,waiting=0 WHERE name='care'")
+        assert outbox.deliver(store, engine, list, now=t0 + 3)
+        care_row = store.db.execute("SELECT tonic,phasic,backoff,waiting FROM motives WHERE name='care'").fetchone()
+        assert tuple(care_row) == pytest.approx((26.0, 5.0, 1.0, 0), abs=0.05)
+
+        # Now run a care-targeted run and deliver it -> care resets cleanly to 0.
+        t_care = t0 + 3 + outbox.MIN_DELIVERY_INTERVAL + 7200
+        engine.db.execute("UPDATE motives SET tonic=90,phasic=10,backoff=0.5,waiting=0 WHERE name='care'")
+        run_care = engine.tick(t_care, draw=0)
+        assert run_care.targets == ["care"]
+        with store.transaction():
+            outbox.enqueue(store, run_care.id, "warm check-in", now=t_care + 1)
+        engine.finish(run_care.id, {"care": "satisfied"}, t_care + 2)
+
+        engine.db.execute("UPDATE motives SET tonic=40,phasic=10,backoff=0.5 WHERE name='care'")
+        assert outbox.deliver(store, engine, list, now=t_care + 2)
+        care_after = store.db.execute("SELECT tonic,phasic,backoff,waiting FROM motives WHERE name='care'").fetchone()
+        assert tuple(care_after) == (0, 0, 1, 0)

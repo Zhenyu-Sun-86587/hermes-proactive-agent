@@ -373,11 +373,14 @@ def test_anticipation_window_across_time_jumps(engine, urgent):
     engine.chat("plans", chat)
     engine._advance(chat + 900)
     assert engine.snapshot()["pressure"]["anticipation"]["tonic"] == 0
-    engine._advance(chat + 2 * DAY)
-    expected = 72 * (1 - math.exp(-(0.65 if urgent else 1) * 23.75 / 12))
-    assert engine.snapshot()["pressure"]["anticipation"]["tonic"] == pytest.approx(expected)
+    engine._advance(chat + DAY)
+    expected_24h = 72 * (1 - math.exp(-(0.65 if urgent else 1) * 23.75 / 12))
+    assert engine.snapshot()["pressure"]["anticipation"]["tonic"] == pytest.approx(expected_24h)
     engine._advance(chat + 3 * DAY)
-    assert engine.snapshot()["pressure"]["anticipation"]["tonic"] == pytest.approx(expected)
+    expected_72h = 72 * (1 - math.exp(-(0.65 if urgent else 1) * (23.75 / 12 + 48 / 48)))
+    assert engine.snapshot()["pressure"]["anticipation"]["tonic"] == pytest.approx(expected_72h)
+    engine._advance(chat + 4 * DAY)
+    assert engine.snapshot()["pressure"]["anticipation"]["tonic"] == pytest.approx(expected_72h)
 
 
 @pytest.mark.parametrize("mode,paused", [("pressure", False), ("heartbeat", False), ("pressure", True)])
@@ -571,14 +574,70 @@ def test_broad_rss_curiosity_throttled_and_capped(engine):
     e.ingest("hermes-releases", [feed_entry("rel-base", "v0.1.0")], 0)
     batch1 = [feed_entry("hn-base", "baseline")] + [feed_entry(f"hn-a-{i}", f"post {i}") for i in range(10)]
     e.ingest("hacker-news", batch1, 1)
-    assert e.snapshot(1)["pressure"]["curiosity"]["phasic"] == 8
+    assert e.snapshot(1)["pressure"]["curiosity"]["phasic"] == 6
 
     for step in range(2, 10):
         batch = batch1 + [feed_entry(f"hn-b-{step}-{i}", f"extra {step}-{i}") for i in range(5)]
         e.ingest("hacker-news", batch, step)
         batch1 = batch
-    assert e.snapshot(9)["pressure"]["curiosity"]["phasic"] == 45
+    assert e.snapshot(9)["pressure"]["curiosity"]["phasic"] == 28
 
-    # Dedicated (broad=False) unmatched feed entries still pulse +20 and can exceed 45.
+    # Dedicated (broad=False) unmatched feed entries still pulse +20 and can exceed 28.
     e.ingest("hermes-releases", [feed_entry("rel-base", "v0.1.0"), feed_entry("rel-1", "v0.2.0")], 9)
-    assert e.snapshot(9)["pressure"]["curiosity"]["phasic"] == 65
+    assert e.snapshot(9)["pressure"]["curiosity"]["phasic"] == 48
+
+
+def test_motive_backoff_recovers_and_prevents_monopoly(engine):
+    e = engine
+    e.db.execute("UPDATE motives SET backoff=0.25 WHERE name IN ('reflection','anticipation')")
+    e._advance(12 * HOUR)
+    expected_12h = 1.0 - 0.75 * math.exp(-1)
+    p12 = e.snapshot(12 * HOUR)["pressure"]
+    assert p12["reflection"]["backoff"] == pytest.approx(expected_12h)
+    assert p12["anticipation"]["backoff"] == pytest.approx(expected_12h)
+    e._advance(72 * HOUR)
+    p72 = e.snapshot(72 * HOUR)["pressure"]
+    assert p72["reflection"]["backoff"] == 1.0 and p72["anticipation"]["backoff"] == 1.0
+
+    # Clear periodic housekeeping due from the 72h jump, then set up a foreground curiosity run.
+    period_run = e.tick(72 * HOUR)
+    assert period_run.track == "housekeeping"
+    e.finish(period_run.id, {}, 72 * HOUR)
+
+    # Last foreground run targeted curiosity -> anticipation at 47 beats curiosity at 52 (<100).
+    e.db.execute("UPDATE motives SET tonic=52,phasic=0 WHERE name='curiosity'")
+    e.db.execute("UPDATE motives SET tonic=0,phasic=0 WHERE name IN ('care','anticipation','reflection')")
+    run1 = e.tick(72 * HOUR + 1, draw=0)
+    assert run1.targets == ["curiosity"]
+    e.finish(run1.id, {"curiosity": "satisfied"}, 72 * HOUR + 2)
+
+    t_next = 74 * HOUR + 10
+    e.db.execute("UPDATE motives SET tonic=52,phasic=0 WHERE name='curiosity'")
+    e.db.execute("UPDATE motives SET tonic=47,phasic=0 WHERE name='anticipation'")
+    e.db.execute("UPDATE motives SET tonic=40,phasic=0 WHERE name='reflection'")
+    e.db.execute("UPDATE motives SET tonic=5,phasic=0 WHERE name='care'")
+    run2 = e.tick(t_next, draw=0)
+    assert run2.targets == ["anticipation"]
+    e.finish(run2.id, {"anticipation": "satisfied"}, t_next + 1)
+
+    # A motive hitting mandatory 100 is never damped even if it ran most recently.
+    t_third = 76 * HOUR + 20
+    e.db.execute("UPDATE motives SET tonic=100,phasic=0 WHERE name='anticipation'")
+    e.db.execute("UPDATE motives SET tonic=60,phasic=0 WHERE name='reflection'")
+    run3 = e.tick(t_third, draw=1)
+    assert run3.targets == ["anticipation"]
+    e.finish(run3.id, {"anticipation": "satisfied"}, t_third + 1)
+
+    # Open user responsibility items are never damped even after winning previously.
+    duty = e.store.create_item("Duty", is_user_responsibility=True, now=t_third + 2)
+    t_fourth = 78 * HOUR + 30
+    e.db.execute("UPDATE items SET tonic=55,phasic=0 WHERE id=?", (duty,))
+    e.db.execute("UPDATE motives SET tonic=50,phasic=0 WHERE name='reflection'")
+    run4 = e.tick(t_fourth, draw=0)
+    assert run4.targets == [str(duty)]
+    e.finish(run4.id, {str(duty): "satisfied"}, t_fourth + 1)
+    t_fifth = 80 * HOUR + 40
+    e.db.execute("UPDATE items SET tonic=55,phasic=0 WHERE id=?", (duty,))
+    e.db.execute("UPDATE motives SET tonic=50,phasic=0 WHERE name='reflection'")
+    run5 = e.tick(t_fifth, draw=0)
+    assert run5.targets == [str(duty)]
