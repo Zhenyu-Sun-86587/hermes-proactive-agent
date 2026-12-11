@@ -1,5 +1,7 @@
 import math
 from dataclasses import replace
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -628,8 +630,8 @@ def test_motive_backoff_recovers_and_prevents_monopoly(engine):
     assert run3.targets == ["anticipation"]
     e.finish(run3.id, {"anticipation": "satisfied"}, t_third + 1)
 
-    # Open user responsibility items are never damped even after winning previously.
-    duty = e.store.create_item("Duty", is_user_responsibility=True, now=t_third + 2)
+    # Open deadline user responsibility items are never damped even after winning previously.
+    duty = e.store.create_item("Duty", is_user_responsibility=True, deadline=t_third + 100_000, now=t_third + 2)
     t_fourth = 78 * HOUR + 30
     e.db.execute("UPDATE items SET tonic=55,phasic=0 WHERE id=?", (duty,))
     e.db.execute("UPDATE motives SET tonic=50,phasic=0 WHERE name='reflection'")
@@ -641,3 +643,56 @@ def test_motive_backoff_recovers_and_prevents_monopoly(engine):
     e.db.execute("UPDATE motives SET tonic=50,phasic=0 WHERE name='reflection'")
     run5 = e.tick(t_fifth, draw=0)
     assert run5.targets == [str(duty)]
+
+
+def test_no_deadline_interest_slow_cadence_diminishing_and_anticipation_floor(tmp_path):
+    with Store(tmp_path) as store:
+        e = Engine(store, Policy(quiet_start=22, quiet_end=8, timezone="Asia/Shanghai"), now=0)
+        interest = e.store.create_item("Rex tips", is_user_responsibility=True, keywords=["rex"], now=0)
+        deadline_duty = e.store.create_item("Exam prep", is_user_responsibility=True, deadline=10 * DAY, now=0)
+        e._advance(DAY)
+        assert e.store.item(interest)["tonic"] == pytest.approx(55 * (1 - math.exp(-24 / 72)))
+        assert e.store.item(interest)["tonic"] < 20 < e.store.item(deadline_duty)["tonic"]
+
+        # Satisfied with a real finding: stays active (no waiting), resets tonic, and dims backoff (1.0 -> 0.5 -> 0.25).
+        # First clear the periodic housekeeping run from crossing into Day 2 and silence deadline_duty.
+        period_run = e.tick(2 * DAY)
+        assert period_run.track == "housekeeping"
+        e.finish(period_run.id, {}, 2 * DAY)
+        e.store.control("complete", deadline_duty, now=2 * DAY)
+        for expected_backoff, t in ((0.5, 2 * DAY + 1), (0.25, 2 * DAY + 3 * HOUR)):
+            e.db.execute("UPDATE motives SET tonic=0,phasic=0")
+            e.db.execute("UPDATE items SET tonic=90,phasic=0 WHERE id=?", (interest,))
+            run = e.tick(t, draw=0)
+            assert run.targets == [str(interest)]
+            e.store.append_note(interest, f"- [finding] tip at {t}", now=t + 1)
+            e.finish(run.id, {str(interest): "satisfied"}, t + 2)
+            row = e.store.item(interest)
+            assert row["attention"] == "active" and row["tonic"] == 0 and row["backoff"] == expected_backoff
+
+        # Mentioning the interest in user chat restores backoff to 1.0.
+        e.chat("how about rex", now=2 * DAY + 4 * HOUR)
+        assert e.store.item(interest)["backoff"] == 1.0
+
+        # Anticipation discharged to 0 after chat + 3*DAY recovers gently toward 50 when material exists.
+        t_ant = 10 * DAY
+        e._advance(t_ant)
+        e.db.execute("UPDATE motives SET tonic=0,phasic=0 WHERE name='anticipation'")
+        e._advance(t_ant + 72 * HOUR)
+        assert e.snapshot(t_ant + 72 * HOUR)["pressure"]["anticipation"]["tonic"] == pytest.approx(
+            50 * (1 - math.exp(-1))
+        )
+
+        # Quiet hours (22:00-08:00 Asia/Shanghai) suppress care (<100), waking cleanly after 08:00.
+        quiet_ts = datetime(2026, 12, 11, 2, 0, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        awake_ts = datetime(2026, 12, 11, 9, 0, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        e.store.set("tick_at", quiet_ts - 60)
+        e.store.set("pressure_at", quiet_ts)
+        e.store.set("maintenance_cycle", e._cycle(awake_ts))
+        e.store.set("last_wake", 0)
+        e.db.execute("UPDATE motives SET tonic=60,phasic=0 WHERE name='care'")
+        e.db.execute("UPDATE motives SET tonic=0,phasic=0 WHERE name!='care'")
+        e.db.execute("UPDATE items SET tonic=0,phasic=0")
+        assert e.tick(quiet_ts, draw=0) is None
+        run_awake = e.tick(awake_ts, draw=0)
+        assert run_awake and run_awake.targets == ["care"]

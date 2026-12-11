@@ -542,7 +542,7 @@ def test_dashboard_reads_during_worker_write(api, home):
 def test_foreground_motive_guidance():
     for name, cues in {"curiosity": ("RSS", "verify"), "reflection": ("note(id)", "ideas()", "assumptions"),
                        "anticipation": ("sync_inbox", "profile memory", "read-only"),
-                       "care": ("recent findings, synced topics, or memories", "check-in", "Report it")}.items():
+                       "care": ("daily-life", "local_time", "synced topics", "memories", "check-in", "Report it")}.items():
         guidance = tracks.FOREGROUND.split(f"For a{'n' if name == 'anticipation' else ''} {name} target", 1)[1]
         assert all(cue in guidance.split("For a", 1)[0] for cue in cues)
 

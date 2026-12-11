@@ -350,3 +350,49 @@ def test_review_reserves_headroom_and_still_runs_on_tight_budget(tmp_path):
         model.llm = ExactFit()
         tracks._review(model, engine, session, payload)
         assert engine.remaining(session.id) == 0
+
+
+def test_foreground_prompt_isolates_motives_includes_local_time_and_recent_sync(tmp_path):
+    from proactive_agent import memory_sync
+
+    now = time.time() - 10
+    with Store(tmp_path / "plugin-data/proactive-agent") as store:
+        engine = Engine(store, Policy(quiet_start=0, quiet_end=0, refractory_seconds=1, timezone="Asia/Shanghai"),
+                        now=now - 100)
+        item = store.create_item("Rex tips", is_user_responsibility=True, now=now)
+        store.append_note(item, "- [finding] Shift+Cmd+P opens palette", now=now)
+        memory_sync.push_sync(store, engine, "recently started morning walks")
+        rows = memory_sync.inbox(store)
+        rows[0]["status"] = "consumed"
+        rows[0]["consumed_at"] = time.time()
+        memory_sync.save_inbox(store, rows)
+
+        # care run: includes local_time/timezone & consumed sync_inbox, omits items/responsibilities/sources.
+        engine.db.execute("UPDATE motives SET tonic=100 WHERE name='care'")
+        care_run = engine.tick(now + 1)
+        assert care_run.targets == ["care"]
+        care_prompt = tracks.foreground_prompt(ctx([]), store, engine, care_run)
+        care_ctx = json.loads(care_prompt.split("Context records:\n")[1])
+        assert care_ctx["timezone"] == "Asia/Shanghai" and "local_time" in care_ctx
+        assert care_ctx["sync_inbox"] == ["recently started morning walks"]
+        assert care_ctx["responsibilities"]["items"] == []
+        assert care_ctx["responsibilities"]["count"] == 1
+        assert care_ctx["active"] == [] and care_ctx["sources"] == {}
+        engine.finish(care_run.id, {"care": "satisfied"}, now + 2)
+
+        # curiosity run: omits responsibilities items and active pool.
+        engine.db.execute("UPDATE motives SET tonic=100 WHERE name='curiosity'")
+        cur_run = engine.tick(now + 4)
+        assert cur_run.targets == ["curiosity"]
+        cur_ctx = json.loads(tracks.foreground_prompt(ctx([]), store, engine, cur_run).split("Context records:\n")[1])
+        assert cur_ctx["responsibilities"]["items"] == [] and cur_ctx["active"] == []
+        assert cur_ctx["sources"]
+        engine.finish(cur_run.id, {"curiosity": "satisfied"}, now + 5)
+
+        # Item-targeted run: includes responsibilities items and recent_target_records.
+        engine.db.execute("UPDATE items SET tonic=100 WHERE id=?", (item,))
+        item_run = engine.tick(now + 7)
+        assert item_run.targets == [str(item)]
+        item_ctx = json.loads(tracks.foreground_prompt(ctx([]), store, engine, item_run).split("Context records:\n")[1])
+        assert [r["id"] for r in item_ctx["responsibilities"]["items"]] == [item]
+        assert item_ctx["recent_target_records"][str(item)] == ["- [finding] Shift+Cmd+P opens palette"]

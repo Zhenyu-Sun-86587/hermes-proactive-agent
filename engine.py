@@ -316,14 +316,16 @@ class Engine:
             dt = max(0, now - begin)
             k = pace * r["backoff"]
             if r["is_user_responsibility"]:
-                growth = 4.0 * dt / HOUR
-                deadline = r["deadline"]
-                if deadline is not None:
+                if r["deadline"] is not None:
+                    growth = 4.0 * dt / HOUR
+                    deadline = r["deadline"]
                     # Integral of a rising rate as the deadline approaches.
                     def proximity(at):
                         return math.exp(-max(deadline - at, 0) / (8 * HOUR))
                     growth += 65 * (proximity(now) - proximity(begin))
-                tonic = min(100.0, r["tonic"] + k * growth)
+                    tonic = min(100.0, r["tonic"] + k * growth)
+                else:
+                    tonic = max(r["tonic"], 55 + (r["tonic"] - 55) * math.exp(-k * exploratory * dt / (72 * HOUR)))
             else:
                 tonic = 65 + (r["tonic"] - 65) * math.exp(-k * exploratory * dt / (20 * HOUR))
             self.db.execute("UPDATE items SET tonic=? WHERE id=?", (tonic, r["id"]))
@@ -359,6 +361,9 @@ class Engine:
                 dt_slow = max(0, min(now, chat_at + 3 * DAY) - max(start, chat_at + DAY))
                 rate = k * (0.65 if urgent else 1.0)
                 tonic = 72 + (r["tonic"] - 72) * math.exp(-rate * (dt_fast / (12 * HOUR) + dt_slow / (48 * HOUR)))
+                dt_floor = max(0, now - max(start, chat_at + 3 * DAY))
+                if dt_floor > 0 and tonic < 50.0 and self._has_reflection_material():
+                    tonic = 50.0 + (tonic - 50.0) * math.exp(-rate * dt_floor / (72 * HOUR))
             else:
                 undisturbed = max(0, now - max(start, last_chat + 15 * 60))
                 tonic = 65 + (r["tonic"] - 65) * math.exp(-k * exploratory * undisturbed / (24 * HOUR))
@@ -391,6 +396,8 @@ class Engine:
             has_open_match = True
             if source is None and r["is_user_responsibility"]:
                 self.store.log("responsibility_mentioned", {"id": r["id"]}, now)
+                if not paused and r["deadline"] is None and r["backoff"] < 1.0:
+                    self.db.execute("UPDATE items SET backoff=1 WHERE id=?", (r["id"],))
             if paused or r["attention"] == "paused":
                 continue
             if r["attention"] == "active" or self.store.activate(r["id"], now):
@@ -685,26 +692,31 @@ class Engine:
             for key, label in labels_used.items():
                 if key not in members or label not in LABELS:
                     raise ValueError(f"Unknown pressure member or release label: {key} {label}")
+                diminish_backoff = None
                 if key not in MOTIVES:
                     item_row = self.db.execute(
-                        "SELECT is_user_responsibility, goal, attention, stagnant_runs FROM items WHERE id=?",
+                        "SELECT is_user_responsibility, deadline, goal, attention, stagnant_runs, backoff FROM items WHERE id=?",
                         (key,),
                     ).fetchone()
-                    if (item_row and not item_row["is_user_responsibility"]
-                            and item_row["goal"] == "open" and item_row["attention"] == "active"):
-                        if key in findings or delivered:
-                            self.db.execute("UPDATE items SET stagnant_runs=0 WHERE id=?", (key,))
-                        elif label == "satisfied":
-                            stagnant = item_row["stagnant_runs"] + 1
-                            self.db.execute("UPDATE items SET stagnant_runs=? WHERE id=?", (stagnant, key))
-                            if stagnant >= 2:
-                                label = "blocked"
-                                self.store.log("exploration_stagnant",
-                                               {"id": int(key), "stagnant_runs": stagnant, "action": "waiting"}, now)
-                            else:
-                                label = "no_progress"
+                    if item_row and item_row["goal"] == "open" and item_row["attention"] == "active":
+                        if not item_row["is_user_responsibility"]:
+                            if key in findings or delivered:
+                                self.db.execute("UPDATE items SET stagnant_runs=0 WHERE id=?", (key,))
+                            elif label == "satisfied":
+                                stagnant = item_row["stagnant_runs"] + 1
+                                self.db.execute("UPDATE items SET stagnant_runs=? WHERE id=?", (stagnant, key))
+                                if stagnant >= 2:
+                                    label = "blocked"
+                                    self.store.log("exploration_stagnant",
+                                                   {"id": int(key), "stagnant_runs": stagnant, "action": "waiting"}, now)
+                                else:
+                                    label = "no_progress"
+                        elif item_row["deadline"] is None and label == "satisfied" and (key in findings or delivered):
+                            diminish_backoff = max(0.25, item_row["backoff"] * 0.5)
                 if key != "care" or not sent:
                     self._discharge(key, label)
+                if diminish_backoff is not None:
+                    self.db.execute("UPDATE items SET backoff=? WHERE id=?", (diminish_backoff, key))
         self.db.execute("UPDATE runs SET ended=? WHERE id=?", (now, run["id"]))
         ownership.retire(self.store, run["id"])
         self.store.log("run.finished", {"run": run["id"], "interrupted": labels is None, "valid": valid,
@@ -768,7 +780,7 @@ class Engine:
             self.record_pressure(now, wake=run is not None)
             return run
 
-    def _pick_pressure_target(self, scores):
+    def _pick_pressure_target(self, scores, now):
         recent = [
             json.loads(r["targets"])[0]
             for r in self.db.execute(
@@ -776,10 +788,20 @@ class Engine:
             )
             if json.loads(r["targets"])
         ]
+        no_deadline_items = {
+            str(r[0]) for r in self.db.execute(
+                "SELECT id FROM items WHERE goal='open' AND attention='active' AND deadline IS NULL"
+            )
+        }
+        quiet = self._quiet(now)
 
         def effective(key):
             total = scores[key]
-            if key not in MOTIVES or total >= 100:
+            if key == "care" and quiet and total < 100:
+                return -1.0
+            if key not in MOTIVES and key not in no_deadline_items:
+                return total
+            if total >= 100:
                 return total
             if len(recent) >= 2 and recent[0] == key and recent[1] == key:
                 return total * 0.55
@@ -863,17 +885,22 @@ class Engine:
                     fires = True
                     pressure_reason = "heartbeat"
                 else:
-                    probability = hazard(scores.values(), dt)
+                    hazard_scores = (
+                        [v for k, v in scores.items() if k != "care"]
+                        if self._quiet(now) and scores.get("care", 0) < 100
+                        else scores.values()
+                    )
+                    probability = hazard(hazard_scores, dt)
                     fires = probability == 1 or (probability > 0 and (random.random() if draw is None else draw) < probability)
                     pressure_reason = "pressure"
                 if fires:
                     reasons.append(pressure_reason)
                     if scores:
-                        targets.append(self._pick_pressure_target(scores))
+                        targets.append(self._pick_pressure_target(scores, now))
             if not reasons:
                 return None
             if not targets and scores:
-                targets.append(self._pick_pressure_target(scores))
+                targets.append(self._pick_pressure_target(scores, now))
             self.db.execute("DELETE FROM timers WHERE at_time<=?", (now,))
             self.db.execute("UPDATE feeds SET pending=0 WHERE pending=1")
             run = self._admit("foreground", reasons, list(dict.fromkeys(targets)), now, limit)
