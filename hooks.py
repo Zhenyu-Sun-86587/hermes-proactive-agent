@@ -9,6 +9,7 @@ from gateway.session_context import get_session_env
 from hermes_cli.config import load_config
 from providers import get_provider_profile
 
+from . import setup
 from .control import policy
 from .engine import MAX_TURNS, Engine
 
@@ -80,12 +81,14 @@ def require_native(config=None):
 def bound_run(ctx, store, session_id="", task_id=""):
     """Lookup retains completed runs so a late response still pays its original invoice."""
     session_id = session_id or get_session_env("HERMES_SESSION_ID", "")
-    if session_id:
-        row = store.db.execute("SELECT run_id FROM run_sessions WHERE session_id=?", (session_id,)).fetchone()
-    elif task_id:
-        row = store.db.execute("SELECT run_id FROM run_sessions WHERE task_id=?", (task_id,)).fetchone()
-    else:
+    if not session_id and not task_id:
         return None
+    field = "session_id" if session_id else "task_id"
+    row = store.db.execute(
+        "SELECT s.run_id FROM run_sessions s JOIN runs r ON r.id=s.run_id "
+        f"WHERE s.{field}=? AND r.track_id=? AND r.worker_profile=? AND r.track='foreground'",
+        (session_id or task_id, store.track_id, setup.profile()),
+    ).fetchone()
     return row[0] if row else None
 
 
@@ -107,9 +110,10 @@ def _bind(ctx, store, engine, user_message, session_id, task_id, platform, is_fi
         return _blocked(str(exc))
     run_id = match.group(1)
     with store.transaction():
-        if not engine.is_current(run_id):
+        row = store.db.execute("SELECT track FROM runs WHERE id=? AND track_id=? AND worker_profile=?",
+                               (run_id, store.track_id, setup.profile())).fetchone()
+        if not row or not engine.is_current(run_id):
             return _blocked("Proactive run is no longer admitted")
-        row = store.db.execute("SELECT track FROM runs WHERE id=?", (run_id,)).fetchone()
         if row["track"] != "foreground":
             return _blocked("Only foreground runs open a native session")
         inserted = store.db.execute("INSERT OR IGNORE INTO run_sessions VALUES(?,?,?)",
@@ -289,16 +293,19 @@ def _bounded(request, remaining, api_mode, route, receipt, counted=None, *, allo
 
 def register(ctx):
     from .integration import worker_store
-    from .setup import WORKER, profile
 
     def worker():
-        return profile() == WORKER
+        return setup.is_worker_profile(setup.profile())
 
     def bind(*, user_message, session_id, task_id="", platform="", is_first_turn=False, **kwargs):
         if worker():
-            with worker_store(ctx) as store:
-                return _bind(ctx, store, Engine(store, policy(store)), user_message,
-                             session_id, task_id, platform, is_first_turn)
+            try:
+                with worker_store(ctx) as store:
+                    return _bind(ctx, store, Engine(store, policy(store)), user_message,
+                                 session_id, task_id, platform, is_first_turn)
+            except Exception:
+                # The host skips failed hooks; an unknown or unavailable worker must fail closed.
+                return _blocked("Proactive session admission failed")
 
     def before_tool(*, tool_name, args, session_id="", task_id="", **kwargs):
         if not worker():
@@ -307,11 +314,14 @@ def register(ctx):
             return _blocked("Tool outside the proactive worker's allowed toolset")
         if tool_name == "session_search" and (args.get("profile") or "/" in str(args.get("session_id", ""))):
             return _blocked("Only this worker profile's sessions are available")
-        with worker_store(ctx) as store:
-            run_id = bound_run(ctx, store, session_id, task_id)
-            if (not run_id or not Engine(store, policy(store)).is_current(run_id)
-                    or store.get("release:" + run_id) is not None):
-                return _blocked("An active proactive session is required")
+        try:
+            with worker_store(ctx) as store:
+                run_id = bound_run(ctx, store, session_id, task_id)
+                if (not run_id or not Engine(store, policy(store)).is_current(run_id)
+                        or store.get("release:" + run_id) is not None):
+                    return _blocked("An active proactive session is required")
+        except Exception:
+            return _blocked("Proactive tool admission failed")
 
     def after_tool(*, tool_name, session_id="", task_id="", duration_ms=None, **kwargs):
         if worker():
@@ -356,19 +366,22 @@ def register(ctx):
                 external = _agent_provider(provider, base_url)
                 if not external and api_mode == "anthropic_messages" and str(base_url).rstrip("/") == DEEPSEEK_ANTHROPIC:
                     if _bounded(request, engine.remaining(run_id), api_mode, route,
-                                store.get("wire_receipt"), allow_count=True) == "count":
+                                store.get("wire_receipt:" + run_id), allow_count=True) == "count":
                         count_result = _deepseek_count(request)
                         counted = count_result["input_tokens"]
                 with store.transaction():
-                    if counted is not None and store.get("release:" + run_id) is not None:
+                    if bound_run(ctx, store, session_id, task_id) != run_id:
+                        return _stop_reply(api_mode)
+                    if store.get("release:" + run_id) is not None:
                         return _stop_reply(api_mode, "Research session finished.")
                     remaining = engine.remaining(run_id)
-                    if not remaining and not engine.is_current(run_id):
+                    if not engine.is_current(run_id):
                         bounded = "control"
                     elif external or (count_result is not None and counted is None):
                         bounded = "unsupported"
                     else:
-                        bounded = _bounded(request, remaining, api_mode, route, store.get("wire_receipt"), counted)
+                        bounded = _bounded(request, remaining, api_mode, route,
+                                           store.get("wire_receipt:" + run_id), counted)
                     if count_result is not None:
                         store.log("request.counted", {"run": run_id, **count_result})
                     if isinstance(bounded, str):
@@ -380,7 +393,7 @@ def register(ctx):
                                                (run_id, api_request_id, bound))
                     attempt_id = attempt.lastrowid
                     if signature:
-                        store.set("wire_request", {"attempt": attempt_id, **signature})
+                        store.set("wire_request:" + run_id, {"attempt": attempt_id, **signature})
         except Exception:
             # An escaping exception makes Hermes invoke the *unmodified* downstream
             # provider. Preserve the admission boundary and surface the underlying error.
@@ -400,7 +413,7 @@ def register(ctx):
                             "SELECT id,bound,settled FROM api_attempts WHERE id=? AND run_id=?",
                             (attempt_id, run_id),
                         ).fetchone()
-                        if row and not row["settled"]:
+                        if row and not row["settled"] and bound_run(ctx, store, session_id, task_id) == run_id:
                             engine.settle(run_id, row["bound"], 0)
                             store.db.execute("UPDATE api_attempts SET settled=1 WHERE id=?", (row["id"],))
             raise
@@ -420,6 +433,8 @@ def register(ctx):
             engine = Engine(store, policy(store))
             with store.transaction():
                 run_id = bound_run(ctx, store, session_id, task_id)
+                if not run_id:
+                    return
                 # Hermes uses one logical request ID across retries. Only the last attempt
                 # can close it; replaying its receipt must preserve older unknown charges.
                 row = store.db.execute("SELECT id,bound,settled FROM api_attempts WHERE run_id=? AND request_id=? "
@@ -427,9 +442,9 @@ def register(ctx):
                 if row and not row["settled"]:
                     engine.settle(run_id, row["bound"], usage["total_tokens"], usage.get("cost_usd"))
                     store.db.execute("UPDATE api_attempts SET settled=1 WHERE id=?", (row["id"],))
-                    pending = store.get("wire_request")
+                    pending = store.get("wire_request:" + run_id)
                     if pending and pending["attempt"] == row["id"] and usage.get("prompt_tokens", 0) > 0:
-                        store.set("wire_receipt", {**pending, "prompt_tokens": usage["prompt_tokens"]})
+                        store.set("wire_receipt:" + run_id, {**pending, "prompt_tokens": usage["prompt_tokens"]})
 
     def before_auxiliary(*, session_id="", task_id="", api_request_id="", started_at=0,
                          request_messages=(), system_prompt="", max_tokens=None, aux_task="", **kwargs):
@@ -439,7 +454,11 @@ def register(ctx):
             engine = Engine(store, policy(store))
             with store.transaction():
                 run_id = bound_run(ctx, store, session_id, task_id)
-                if not run_id:
+                if not run_id or not engine.is_current(run_id) or store.get("release:" + run_id) is not None:
+                    return
+                key = f"aux:{api_request_id}:{started_at}"
+                if store.db.execute("SELECT 1 FROM api_attempts WHERE run_id=? AND request_id=?",
+                                    (run_id, key)).fetchone():
                     return
                 available = engine.remaining(run_id)
                 size = len(json.dumps(request_messages, ensure_ascii=False, default=str).encode())
@@ -447,7 +466,7 @@ def register(ctx):
                 if bound:
                     engine.reserve(run_id, bound)
                     store.db.execute("INSERT INTO api_attempts(run_id,request_id,bound) VALUES(?,?,?)",
-                                     (run_id, f"aux:{api_request_id}:{started_at}", bound))
+                                     (run_id, key, bound))
                 store.log("auxiliary.started", {"run": run_id, "task": aux_task, "reserved": bound})
 
     def auxiliary(*, usage=None, session_id="", task_id="", aux_task="", api_request_id="", started_at=0, **kwargs):
@@ -458,8 +477,10 @@ def register(ctx):
                     engine = Engine(store, policy(store))
                     with store.transaction():
                         key = f"aux:{api_request_id}:{started_at}"
-                        row = store.db.execute("SELECT id,bound FROM api_attempts WHERE run_id=? AND request_id=?",
-                                               (run_id, key)).fetchone()
+                        row = store.db.execute("SELECT id,bound,settled FROM api_attempts WHERE run_id=? AND request_id=? "
+                                               "ORDER BY id DESC LIMIT 1", (run_id, key)).fetchone()
+                        if row and row["settled"]:
+                            return
                         if usage and usage.get("total_tokens"):
                             if row:
                                 engine.settle(run_id, row["bound"], usage["total_tokens"], usage.get("cost_usd"))
@@ -467,6 +488,8 @@ def register(ctx):
                             else:
                                 # Hermes' auxiliary before-hook observes the request; it cannot veto.
                                 engine.account(run_id, usage["total_tokens"], usage.get("cost_usd"))
+                                store.db.execute("INSERT INTO api_attempts(run_id,request_id,bound,settled) VALUES(?,?,0,1)",
+                                                 (run_id, key))
                         store.log("auxiliary.finished", {"run": run_id, "task": aux_task,
                                                          "tokens": usage.get("total_tokens") if usage else None})
 

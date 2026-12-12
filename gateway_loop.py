@@ -50,8 +50,17 @@ def request_tick(store):
     return False
 
 
-def request_wake(store):
+def request_wake(store, track_id=None):
+    tid = store.track_id if track_id is None else track_id
     if gateway_active(store):
+        now = time()
+        with store.transaction():
+            store.for_track(tid)
+            store.db.execute(
+                "INSERT INTO wake_requests(track_id,requested_at,expires_at) VALUES(?,?,?) "
+                "ON CONFLICT(track_id) DO UPDATE SET requested_at=excluded.requested_at,expires_at=excluded.expires_at",
+                (tid, now, now + 600),
+            )
         (store.data_dir / "wake.request").touch()
         return True
     return False

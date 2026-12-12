@@ -1,4 +1,4 @@
-"""Provision the dedicated profile and its gateway startup hook from default."""
+"""Provision isolated worker profiles and the default gateway startup hook."""
 import argparse
 import json
 import os
@@ -6,7 +6,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from hermes_cli.config import split_model_config_default
 from hermes_constants import get_default_hermes_root, get_hermes_home
@@ -38,6 +38,20 @@ def profile():
     home = get_hermes_home().resolve()
     root = root_home().resolve()
     return "default" if home == root else home.name if home.parent == root / "profiles" else None
+
+
+def is_worker_profile(name):
+    return isinstance(name, str) and (name == WORKER or name.startswith(WORKER + "-"))
+
+
+def _worker_home(root, worker_name):
+    if not is_worker_profile(worker_name) or not re.fullmatch(r"[a-z0-9_-]{1,64}", worker_name):
+        raise ValueError("Invalid proactive worker profile name")
+    profiles = root / "profiles"
+    worker = profiles / worker_name
+    if profiles.is_symlink() or worker.is_symlink() or (worker / "config.yaml").is_symlink():
+        raise ValueError("Worker paths must stay within the isolated profile")
+    return worker
 
 
 def hermes_argv(args):
@@ -120,6 +134,7 @@ def _atomic(path, data):
     with NamedTemporaryFile(dir=path.parent, delete=False) as output:
         tmp = Path(output.name)
         try:
+            tmp.chmod(0o600)
             output.write(data)
             output.flush()
             os.fsync(output.fileno())
@@ -150,9 +165,9 @@ def _model_route(config):
     return route
 
 
-def default_route_info(root):
+def default_route_info(root, worker_name=WORKER):
     default = _model_route(_config(root))
-    worker = _model_route(_config(root / "profiles" / WORKER))
+    worker = _model_route(_config(_worker_home(root, worker_name)))
     return {"default_model": default.get("default"), "default_provider": default.get("provider"),
             "worker_model": worker.get("default"), "worker_provider": worker.get("provider")}
 
@@ -170,21 +185,26 @@ def _write_config(home, config):
     _atomic(home / "config.yaml", safe_dump(config, allow_unicode=True, sort_keys=False).encode())
 
 
-def _install(root, model, provider):
+def _link_plugin(home):
+    plugins = home / "plugins"
+    plugins.mkdir(exist_ok=True)
+    link = plugins / PLUGIN
+    source = Path(__file__).resolve().parent
+    if not link.exists() and not link.is_symlink():
+        link.symlink_to(source, target_is_directory=True)
+    elif link.resolve() != source:
+        raise ValueError(f"conflicting plugin installation at {link}")
+
+
+def provision_worker(root, worker_name, *, model=None, provider=None, system_prompt=None):
+    """Create a complete profile before publishing it; refresh only managed files in place."""
     from gateway.config import Platform
     from .tracks import deepseek_review_task
 
-    worker = root / "profiles" / WORKER
-    (worker / "plugins").mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).resolve().parent
-    for home in (root, worker):
-        plugins = home / "plugins"
-        plugins.mkdir(exist_ok=True)
-        link = plugins / PLUGIN
-        if not link.exists():
-            link.symlink_to(source, target_is_directory=True)
-        elif link.resolve() != source:
-            raise ValueError(f"conflicting plugin installation at {link}")
+    worker = _worker_home(root, worker_name)
+    for name in ("plugins", "memories", "sessions", "state.db", "memory_store.db", "SOUL.md"):
+        if (worker / name).is_symlink():
+            raise ValueError(f"Worker path {name} must stay within the isolated profile")
     default = _config(root)
     config = _config(worker)
     extract_backend = (config.get("web") or {}).get("extract_backend")
@@ -206,9 +226,9 @@ def _install(root, model, provider):
     else:
         config.pop("model", None)
     # Shared .env credentials must not start duplicate messaging adapters under the worker.
-    platforms = {p.value for p in Platform if p != Platform.LOCAL} | set(default.get("platforms", {}))
+    platforms = {p.value for p in Platform} | set(default.get("platforms") or {}) | set(config.get("platforms") or {})
     for name in sorted(platforms - {"local"}):
-        config.setdefault("platforms", {}).setdefault(name, {})["enabled"] = False
+        config.setdefault("platforms", {})[name] = {"enabled": False}
     _enable(config)
     config.setdefault("tools", {})["tool_search"] = {"enabled": "off"}
     config.setdefault("memory", {})["nudge_interval"] = 0
@@ -222,9 +242,32 @@ def _install(root, model, provider):
         extra.setdefault("max_tokens", 1500)
         if not task.get("reasoning_effort") and "reasoning" not in extra:
             extra.setdefault("thinking", {"type": "disabled"})
-    _write_config(worker, config)
-    env = root / ".env"
-    _atomic(worker / ".env", env.read_bytes() if env.is_file() else b"")
+    worker.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=worker.parent, prefix=".provision-") as staging:
+        staged = Path(staging)
+        _write_config(staged, config)
+        if system_prompt is not None:
+            _atomic(staged / "SOUL.md", system_prompt.encode("utf-8"))
+        env = root / ".env"
+        _atomic(staged / ".env", env.read_bytes() if env.is_file() else b"")
+        home = worker if worker.exists() else staged
+        _link_plugin(home)
+        for name in ("memories", "sessions"):
+            (home / name).mkdir(mode=0o700, exist_ok=True)
+        if home == staged:
+            staged.rename(worker)
+        else:
+            # Keep live SQLite handles, session history and memory intact. Publish config last.
+            for name in (".env", "SOUL.md", "config.yaml"):
+                if (staged / name).exists():
+                    (staged / name).replace(worker / name)
+    return worker
+
+
+def _install(root, model, provider):
+    _link_plugin(root)
+    provision_worker(root, WORKER, model=model, provider=provider)
+    default = _config(root)
     if (PLUGIN not in default.get("plugins", {}).get("enabled", [])
             or PLUGIN in default.get("plugins", {}).get("disabled", [])):
         _enable(default)

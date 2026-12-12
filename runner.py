@@ -32,29 +32,41 @@ def direct_send(ctx, store, engine, run_id, text, *, report_through=None):
 
 
 def execute(ctx, store):
-    engine = Engine(store, control.policy(store))
     run = Run(**json.load(sys.stdin))
+    tstore = store.for_track(run.track_id)
+    if setup.profile() != run.worker_profile:
+        raise ValueError("housekeeping run worker profile mismatch")
+    engine = Engine(tstore, control.policy(tstore))
     if run.track != "housekeeping" or not engine.is_current(run.id):
         raise ValueError("housekeeping run is no longer admitted")
-    tracks.run_track(ctx, store, engine, run,
-                     lambda text, cutoff: direct_send(ctx, store, engine, run.id, text,
-                                                      report_through=cutoff))
+    tracks.run_track(
+        ctx,
+        tstore,
+        engine,
+        run,
+        lambda text, cutoff: direct_send(ctx, tstore, engine, run.id, text, report_through=cutoff),
+    )
 
 
 def supervise(ctx, store, engine, run, stopping=None):
-    seconds = ctx.get_config("run_seconds", RUN_SECONDS)
-    turns = ctx.get_config("max_turns", MAX_TURNS)
+    default_seconds = ctx.get_config("run_seconds", RUN_SECONDS)
+    default_turns = ctx.get_config("max_turns", MAX_TURNS)
+    seconds = engine.policy.run_seconds if engine.policy.run_seconds != RUN_SECONDS else default_seconds
+    turns = engine.policy.max_turns if engine.policy.max_turns != MAX_TURNS else default_turns
     if seconds <= 0 or turns <= 0:
         raise ValueError("run_seconds and max_turns must be positive")
-    profile = setup.WORKER
-    hooks.require_native(setup._config(store.data_dir.parents[1] / "profiles" / profile))
+    profile = run.worker_profile
+    worker_dir = setup._worker_home(store.data_dir.parents[1], profile)
+    hooks.require_native(setup._config(worker_dir))
     if run.track == "foreground":
         store.set("turn_limit:" + run.id, turns)
         prompt = tracks.foreground_prompt(ctx, store, engine, run)
         payload = f"PROACTIVE_RUN {run.id}\n{prompt}"
-        args = ["-p", profile, "chat", "--query-file", "-", "--oneshot", "-Q",
-                "--toolsets", hooks.TOOLSETS, "--max-turns", str(turns),
-                "--run-budget", str(seconds), "--source", "tool"]
+        args = [
+            "-p", profile, "chat", "--query-file", "-", "--oneshot", "-Q",
+            "--toolsets", hooks.TOOLSETS, "--max-turns", str(turns),
+            "--run-budget", str(seconds), "--source", "tool",
+        ]
     else:
         args = ["-p", profile, "proactive", "execute-run"]
         payload = json.dumps(asdict(run))
@@ -62,14 +74,23 @@ def supervise(ctx, store, engine, run, stopping=None):
     started = time.monotonic()
     deadline = started + seconds + 30
     stop_reason = None
-    with subprocess.Popen(hermes_command(args), stdin=subprocess.PIPE, text=True,
-                          stdout=subprocess.DEVNULL, cwd=store.data_dir,
-                          start_new_session=True) as child:
+    with subprocess.Popen(
+        hermes_command(args),
+        stdin=subprocess.PIPE,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        cwd=store.data_dir,
+        start_new_session=True,
+    ) as child:
         try:
             child.stdin.write(payload)
             child.stdin.close()
-            while (child.poll() is None and (stopping is None or not stopping.is_set())
-                   and engine.is_current(run.id) and time.monotonic() < deadline):
+            while (
+                child.poll() is None
+                and (stopping is None or not stopping.is_set())
+                and engine.is_current(run.id)
+                and time.monotonic() < deadline
+            ):
                 time.sleep(0.25)
         finally:
             if child.poll() is None:
@@ -111,15 +132,20 @@ def _execute_admitted(ctx, store, engine, run, stopping=None):
             elif labels is not None:
                 reason = "completed"
             elif reason is None:
-                last_stop = store.db.execute("""
+                last_stop = store.db.execute(
+                    """
                     SELECT json_extract(detail,'$.reason') FROM events
-                    WHERE kind='request.stopped' AND json_extract(detail,'$.run')=?
+                    WHERE track_id=? AND kind='request.stopped' AND json_extract(detail,'$.run')=?
                     ORDER BY id DESC LIMIT 1
-                """, (run.id,)).fetchone()
-                spent = store.db.execute(
-                    "SELECT reserved FROM runs WHERE id=?", (run.id,)).fetchone()
+                    """,
+                    (store.track_id, run.id),
+                ).fetchone()
+                spent = store.db.execute("SELECT reserved FROM runs WHERE id=?", (run.id,)).fetchone()
                 calls = store.db.execute(
-                    "SELECT count(DISTINCT request_id) FROM api_attempts WHERE run_id=?", (run.id,)).fetchone()[0]
+                    "SELECT count(DISTINCT request_id) FROM api_attempts WHERE run_id=?",
+                    (run.id,),
+                ).fetchone()[0]
+                turn_limit = store.get("turn_limit:" + run.id, ctx.get_config("max_turns", MAX_TURNS))
                 if last_stop:
                     reason = last_stop[0]
                     budget_stop = reason == "budget" and not spent["reserved"]
@@ -127,7 +153,7 @@ def _execute_admitted(ctx, store, engine, run, stopping=None):
                     reason = "worker_error"
                 elif code:
                     reason = "child_exit"
-                elif run.track == "foreground" and calls >= ctx.get_config("max_turns", MAX_TURNS):
+                elif run.track == "foreground" and calls >= turn_limit:
                     reason = "turn_limit"
                 else:
                     reason = "missing_finish"
@@ -137,13 +163,20 @@ def _execute_admitted(ctx, store, engine, run, stopping=None):
             store.db.execute("DELETE FROM state WHERE key IN (?,?)", ("release:" + run.id, "turn_limit:" + run.id))
 
     failed = bool(labels is None and (code or not budget_stop))
-    result = {"run": run.id, "track": run.track, "exit": (code or 1) if failed else 0, "reason": reason}
+    result = {
+        "run": run.id,
+        "track": run.track,
+        "track_id": run.track_id,
+        "worker_profile": run.worker_profile,
+        "exit": (code or 1) if failed else 0,
+        "reason": reason,
+    }
     if labels is None:
         result["child_exit"] = code
     return result
 
 
-def heartbeat(ctx, store, stopping=None, *, force=False):
+def heartbeat(ctx, store, stopping=None, *, force=False, force_track=None):
     engine = Engine(store, control.policy(store))
     if stopping is not None and stopping.is_set():
         return {"wake": False, "stopping": True}
@@ -151,34 +184,49 @@ def heartbeat(ctx, store, stopping=None, *, force=False):
         with outbox.delivery_lock(store) as acquired:
             if acquired:
                 outbox.deliver(store, engine, hermes_command)
-        rss.poll(engine)
+        rss.poll_all(store)
     if stopping is not None and stopping.is_set():
         return {"wake": False, "stopping": True}
+    target_track = force_track
+    if target_track is None and force:
+        has_req = store.db.execute(
+            "SELECT 1 FROM wake_requests WHERE expires_at>=? LIMIT 1", (time.time(),)
+        ).fetchone()
+        if not has_req:
+            target_track = store.track_id
     with store.transaction():
         # RSS is polled outside the lock. Apply any policy change committed during I/O.
         engine.policy = control.policy(store)
-        run = engine.tick(housekeeping_due=tracks.housekeeping_due(store), force=force)
+        run = engine.tick_all(force_track=target_track, housekeeping_check=tracks.housekeeping_due)
     if not run:
         result = {"wake": False, "paused": store.get("paused")}
-        if force:
-            result["reason"] = "paused" if store.get("paused") else "running" if engine._running() else "budget"
+        if force or force_track:
+            tstore = store.for_track(target_track) if target_track else store
+            result["reason"] = (
+                "paused" if tstore.is_paused() else "running" if engine._running() else "budget"
+            )
         return result
+    tstore = store.for_track(run.track_id)
+    tengine = Engine(tstore, control.policy(tstore))
     with ownership.hold(store, run.id):
-        return _execute_admitted(ctx, store, engine, run, stopping)
+        return _execute_admitted(ctx, tstore, tengine, run, stopping)
 
 
-def run_loop(ctx, store, *, once, force=False):
+def run_loop(ctx, store, *, once, force=False, track_id=None):
     from .gateway_loop import request_tick, request_wake, scheduler_lock
 
     with scheduler_lock(store.data_dir, "cli") as acquired:
         if not acquired:
-            if once and (request_wake(store) if force else request_tick(store)):
+            if once and (request_wake(store, track_id=track_id) if force else request_tick(store)):
                 print(control.json_text({"queued": True}))
                 return
             raise ValueError("另一个调度器正在运行")
         Engine(store, control.policy(store)).restart(tick_seconds=store.get("tick_seconds", 60))
         while True:
-            result = heartbeat(ctx, store, force=force) if force else heartbeat(ctx, store)
+            if force:
+                result = heartbeat(ctx, store, force=True, force_track=track_id or store.track_id)
+            else:
+                result = heartbeat(ctx, store)
             print(control.json_text(result), flush=True)
             if once:
                 if result.get("exit"):

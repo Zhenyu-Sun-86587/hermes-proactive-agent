@@ -32,8 +32,10 @@
   const metric = (label, value) => area('pa-metric', muted(label), h('strong', null, value));
   const reasonText = {
     refractory_cooldown: '等待不应期结束', pressure: '压力触发', heartbeat: '周期心跳', manual_debug: '手动调试触发',
-    timer: '预约触发', deadline: '事项截止', period_report: '周期汇报', running: '已有运行正在执行', paused: '调度已暂停', quiet_hours: '勿扰时段'
+    timer: '预约触发', deadline: '事项截止', period_report: '周期汇报', running: '已有运行正在执行', paused: '调度已暂停',
+    track_paused: '本轨已暂停', quiet_hours: '勿扰时段', idle: '当前空闲'
   };
+  const originBadge = origin => origin && badge('来源 · ' + (typeof origin === 'string' ? origin : JSON.stringify(origin)));
 
   // Electron wraps REST failures in an IPC message. Web usually supplies the detail directly.
   function errorText(error) {
@@ -59,9 +61,9 @@
       loading.current = true;
       try {
         const data = await request(path);
-        if (sequence.current === id) setSnapshot({ data, error: '', received: Date.now() });
+        if (sequence.current === id) setSnapshot({ request, data, error: '', received: Date.now() });
       } catch (e) {
-        if (sequence.current === id) setSnapshot(prev => ({ ...prev, error: errorText(e) }));
+        if (sequence.current === id) setSnapshot(prev => ({ ...prev, error: errorText(e), failedRequest: request }));
       } finally {
         if (sequence.current === id) loading.current = false;
       }
@@ -74,7 +76,7 @@
         sequence.current++;
       };
     }, [reload, interval]);
-    return { ...snapshot, reload };
+    return { ...snapshot, error: snapshot.failedRequest === request ? snapshot.error : '', reload };
   }
 
   function ReadError({ error, retry, label }) {
@@ -93,19 +95,20 @@
     return [Math.floor(left / 3600), Math.floor(left % 3600 / 60), left % 60].map(n => String(n).padStart(2, '0')).join(':');
   }
 
-  function Navigation({ data, workspace, setWorkspace, mutate, busy, refresh }) {
+  function Navigation({ data, workspace, setWorkspace, mutate, busy, refresh, track }) {
     const { runtime } = data;
     const action = (label, verb, props = {}) => button(label,
       () => mutate('/control', 'POST', { action: verb }, label + '指令已提交'), { disabled: busy, ...props });
     const itemCount = new Set([...data.active, ...data.waiting, ...data.responsibilities, ...(data.closed || [])].map(item => item.id)).size;
-    const counts = { ideas: data.ideas.length, items: itemCount, records: data.recent_events.length };
+    const counts = { ideas: data.ideas.length, items: itemCount, findings: data.findings?.length, records: data.recent_events.length };
     return area('pa-tabbar',
       h('nav', { className: 'pa-nav', 'aria-label': '主动调度工作台' }, ...workspaces.map(([id, label]) =>
+        (id !== 'findings' || data.findings) &&
         h('button', { type: 'button', key: id, 'aria-current': workspace === id ? 'page' : undefined,
           onClick: () => setWorkspace(id) }, label, counts[id] != null && h('span', { className: 'pa-count' }, counts[id])))),
-      area('pa-tools', action(runtime.paused ? '恢复' : '暂停', runtime.paused ? 'resume' : 'pause'),
-        action('立即评估', 'tick', { className: 'pa-primary' }),
-        action('调试触发一次', 'wake_now', {
+      area('pa-tools', track && muted('全局'), action(runtime.paused ? '恢复' : '暂停', runtime.paused ? 'resume' : 'pause'),
+        action('立即评估', 'tick', { className: track ? '' : 'pa-primary' }),
+        !track && action('调试触发一次', 'wake_now', {
           disabled: busy || runtime.paused || !!runtime.running_run_id,
           title: '调试用：跳过不应期与压力阈值，立即强制触发一次前台主动研究'
         }),
@@ -113,9 +116,10 @@
         action('停止当前运行', 'stop', { disabled: busy || !runtime.running_run_id })));
   }
 
-  function Overview({ data, received, request, revision }) {
+  function Overview({ data, received, request, revision, track }) {
     const { runtime, budget, schedule, delivery } = data;
-    const status = runtime.paused ? '已暂停' : runtime.running_run_id ? '执行中' :
+    const paused = runtime.paused || runtime.track_paused || track?.paused || track?.enabled === false;
+    const status = paused ? '已暂停' : runtime.running_run_id ? '执行中' :
       runtime.gateway_loop_active ? '待评估' : '等待心跳';
     const pending = delivery.queue?.pending || 0;
     const uncertain = (delivery.queue?.uncertain || 0) + (delivery.queue?.sending || 0);
@@ -132,13 +136,14 @@
         area('pa-stat', muted('预算配速'), h('strong', null, '×' + Number(budget.pacing.toFixed(3))),
           muted(count(budget.spent) + ' / ' + count(budget.cycle_tokens) + ' Token'),
           area('pa-bar', h('i', { style: { width: clamp(100 * budget.spent / (budget.cycle_tokens || 1)) + '%' } }))),
-        area('pa-stat', muted('推送状态'), h('strong', null, delivery.dry_run ? '观察模式' : '真实推送'),
-          muted(delivery.delivery_target || '尚未绑定目标'),
+        area('pa-stat', muted('推送状态'), h('strong', null, track ? deliveryLabel(track.policy) : delivery.dry_run ? '观察模式' : '真实推送'),
+          muted(track && track.id !== 'general' ? (delivery.can_send ? '允许发送' : '暂不可发送') : delivery.delivery_target || '尚未绑定目标'),
           muted('最近 24 小时 · ' + delivery.sent_last_24h + ' / ' + delivery.max_messages + ' 条'),
           queueParts.length > 0 && muted(queueParts.join(' · '))),
-        area('pa-stat', muted('运行状态'), h('strong', { className: 'pa-status ' + (runtime.paused || !runtime.gateway_loop_active ? 'warn' : 'good') }, status),
+        area('pa-stat', muted('运行状态'), h('strong', { className: 'pa-status ' + (paused || !runtime.gateway_loop_active ? 'warn' : 'good') }, status),
           muted(runtime.gateway_loop_active ? 'Gateway 心跳活跃' : 'Gateway 心跳未活跃'),
-          muted(runtime.quiet_active ? '当前为勿扰时段' : '当前可调度'), runtime.running_run_id && muted(runtime.running_run_id))),
+          muted(paused ? runtime.paused ? '全局已暂停' : '本轨已暂停' : runtime.quiet_active ? '当前为勿扰时段' : '当前可调度'),
+          runtime.running_run_id && muted(runtime.running_run_id))),
       h(Pressure, { data, request, revision }),
       section('调度时间表', null, area('pa-grid', metric('下次心跳', stamp(schedule.next_heartbeat_at)),
         metric('不应期解除', stamp(schedule.refractory_until)), metric('最近预约', stamp(schedule.next_timer_at)),
@@ -281,7 +286,7 @@
         return h('article', { key: idea.id, className: 'pa-row' },
           editing === idea.id ? h(IdeaForm, { idea, mutate, close: () => setEditing(null) }) :
             area('pa-stack', h('strong', { className: 'pa-prose' }, idea.text),
-              area('pa-actions', ...idea.tags.map(t => h('span', { key: t, className: 'pa-badge' }, t)),
+              area('pa-actions', originBadge(idea.origin), ...idea.tags.map(t => h('span', { key: t, className: 'pa-badge' }, t)),
                 muted(cooling ? '24h 冷却至 ' + stamp(idea.cooldown_until) : '可召回')),
               muted('创建 ' + stamp(idea.created_at) + ' · 上次召回 ' + stamp(idea.last_recalled)),
               area('pa-actions', button('编辑', () => setEditing(idea.id)), button('晋升探索', () => promote(false)),
@@ -339,7 +344,7 @@
         return h('article', { className: 'pa-row', key: item.id },
           area('pa-heading', button(item.title, () => setOpen(open === item.id ? null : item.id),
             { className: 'pa-title-button', 'aria-expanded': open === item.id, title: '查看研究笔记' }),
-            item.is_user_responsibility && badge('用户责任', 'warn')),
+            area('pa-actions', originBadge(item.origin), item.is_user_responsibility && badge('用户责任', 'warn'))),
           muted('#' + item.id + ' · ' + ({ done: '已完成', abandoned: '已放弃', impossible: '无法完成', cancelled: '已取消' }[item.goal] ||
           { active: '活跃', waiting: '等待', paused: '已暂停' }[item.attention]) +
             ' · 截止 ' + stamp(item.deadline)),
@@ -347,6 +352,16 @@
             act('标记完成', 'complete'), act('取消事项', 'cancel')),
           open === item.id && h(Note, { request, id: item.id }));
       }), !items.length && empty('此分组暂无事项。'));
+  }
+
+  function Findings({ data }) {
+    const findings = data.findings || [];
+    const kinds = { finding: '发现', failed: '失败', excluded: '已排除', blocker: '阻塞', next: '下一步', draft: '草稿' };
+    return section('研究发现', badge(findings.length), ...findings.map(row =>
+      h('article', { className: 'pa-row', key: row.id },
+        area('pa-actions', badge(kinds[row.kind] || row.kind), originBadge(row.origin),
+          row.item_id != null && muted('事项 #' + row.item_id), muted(stamp(row.created_at))),
+        h('p', { className: 'pa-prose' }, row.text))), !findings.length && empty('本轨暂无研究发现。'));
   }
 
   const cronTemplate = '使用 proactive_manage 将本轮新增且允许共享的用户动态整理为 push_sync，包含 summary、topics、ideas、memory_notes 和真实的 last_user_active_at（带时区）。没有新增动态时跳过投递。用 export_since(since=上次成功保存的 cursor, ack=false) 读取全部变更，首次使用 since=0。复核事项笔记、摘要、记忆和 facts，去重后将有依据的结论写入主 Agent 记忆；成功后保存返回的 cursor 供下次使用。失败时保留旧游标重试。';
@@ -358,6 +373,88 @@
   ];
 
   const setupPolicyFields = policyFields.filter(([key]) => key !== 'tick_seconds' && key !== 'refractory_seconds');
+  const localPolicyFields = policyFields.filter(([key]) => !['timezone', 'quiet_start', 'quiet_end', 'tick_seconds'].includes(key));
+  const trackNumbers = [...localPolicyFields, ['active_limit', '活跃槽位', 1], ['idea_limit', '灵感上限', 1],
+    ['max_turns', '每轮回合上限', 1], ['run_seconds', '每轮时限（秒）', 1]];
+  const modes = { pressure: '压力驱动', heartbeat: '周期心跳' };
+  const deliveryModes = { inherit: '跟随全局', disabled: '不投递', silent: '静默（不投递）', dry_run: '仅记录', live: '真实推送' };
+  const deliveryLabel = policy => deliveryModes[policy.delivery_mode] || policy.delivery_mode || '跟随全局';
+  const trackPath = track => '/tracks/' + encodeURIComponent(track.id);
+
+  function TrackForm({ track, mutate, close }) {
+    const policy = { mode: 'pressure', refractory_seconds: 7200, cycle_tokens: 500000, run_tokens: 360000,
+      reserve_tokens: 30000, active_limit: 5, idea_limit: 25, delivery_mode: 'disabled', max_messages: 3,
+      respect_quiet_hours: true, period_report: false, max_turns: 50, run_seconds: 900, ...track?.policy };
+    async function submitTrack(event) {
+      event.preventDefault();
+      const values = new FormData(event.currentTarget);
+      const text = key => values.get(key).trim();
+      const body = {
+        display_name: text('display_name'), purpose: text('purpose'), guidance: text('guidance'), motives: tags(text('motives')),
+        policy: { mode: text('mode'), delivery_mode: text('delivery_mode'),
+          respect_quiet_hours: values.has('respect_quiet_hours'), period_report: values.has('period_report'),
+          ...Object.fromEntries(trackNumbers.map(([key]) => [key, Number(values.get(key))])) }
+      };
+      if (!track) body.id = text('id');
+      for (const key of ['model', 'provider']) if (text(key) || track?.[key]) body[key] = text(key) || null;
+      if (await mutate(track ? trackPath(track) : '/tracks', track ? 'PATCH' : 'POST', body,
+        track ? '轨道已更新' : '轨道已创建', body.id)) close();
+    }
+    const choice = (name, label, options) => field(label, h('select', { name, defaultValue: policy[name] },
+      ...Object.entries(options).map(([value, title]) => h('option', { key: value, value }, title)),
+      !options[policy[name]] && h('option', { value: policy[name] }, policy[name])));
+    return h('form', { className: 'pa-card pa-form', onSubmit: submitTrack },
+      h('h2', null, track ? '编辑轨道 · ' + track.id : '新建业务轨道'),
+      area('pa-grid',
+        !track && field('轨道 ID（创建后不可更改）', h('input', { name: 'id', placeholder: 'research', required: true })),
+        field('轨道名称', h('input', { name: 'display_name', required: true, defaultValue: track?.display_name })),
+        field('模型（可选）', h('input', { name: 'model', defaultValue: track?.model || '' })),
+        field('提供商（可选）', h('input', { name: 'provider', defaultValue: track?.provider || '' }))),
+      area('pa-grid', field('目标', h('textarea', { name: 'purpose', rows: 2, defaultValue: track?.purpose })),
+        field('执行指引', h('textarea', { name: 'guidance', rows: 2, defaultValue: track?.guidance }))),
+      area('pa-grid', field('动机（逗号分隔）', h('input', { name: 'motives', defaultValue: (track?.motives || ['curiosity']).join(', ') })),
+        choice('mode', '调度模式', modes), choice('delivery_mode', '投递模式', deliveryModes)),
+      area('pa-grid', ...trackNumbers.map(([name, label, min]) => h('label', { className: 'pa-field', key: name }, label,
+        h('input', { name, type: 'number', min, required: true, defaultValue: policy[name] })))),
+      area('pa-actions', ...[['respect_quiet_hours', '遵守勿扰时段'], ['period_report', '周期汇报']].map(([name, title]) =>
+        h('label', { key: name, className: 'pa-toggle' }, h('input', { name, type: 'checkbox', defaultChecked: policy[name] }), title))),
+      area('pa-actions', submit(track ? '保存轨道' : '创建轨道'), button('取消', close)));
+  }
+
+  function TrackManager({ tracks, track, trackId, runtime, select, mutate, busy, writing }) {
+    const [editor, setEditor] = useState(null);
+    const paused = track?.paused || runtime?.track_paused;
+    const archived = tracks.filter(t => t.deleted_at != null);
+    const act = (t, action, message, next) => mutate(trackPath(t) + '/' + action, 'POST', {}, message, next);
+    return area('pa-tracks',
+      area('pa-heading', h('h2', null, '调度轨道'),
+        button('新建轨道', () => setEditor('create'), { disabled: busy || !track })),
+      area('pa-track-list', ...tracks.filter(t => t.deleted_at == null).map(t => {
+        const status = t.paused ? '已暂停' : t.enabled ? '已启用' : '未启用';
+        const isMaint = t.kind === 'maintenance';
+        return h('button', { key: t.id, type: 'button', 'aria-pressed': trackId === t.id, disabled: writing || isMaint,
+          title: isMaint ? '内置维护服务，按各业务轨道自动触发' : undefined,
+          'aria-label': isMaint ? t.display_name + '（内置维护服务）' : '切换至' + t.display_name,
+          onClick: () => !isMaint && select(t.id) },
+          h('span', { className: 'pa-heading' }, h('strong', null, t.display_name), badge(status, t.paused || !t.enabled ? 'warn' : 'good')),
+          muted([isMaint ? '维护' : '业务', modes[t.policy.mode] || t.policy.mode, deliveryLabel(t.policy)].join(' · ')),
+          muted('预算 ' + count(t.budget.spent) + ' / ' + count(t.policy.cycle_tokens) + ' Token'));
+      })),
+      track && h('fieldset', { className: 'pa-controls pa-stack', disabled: busy },
+        area('pa-heading', area('pa-actions', h('strong', null, track.display_name), muted(track.id),
+          track.builtin && badge('内置'), muted('智能体 · ' + track.worker_profile)),
+          area('pa-actions', button('编辑轨道', () => setEditor('edit')),
+            button(paused ? '恢复本轨' : '暂停本轨', () => paused ? act(track, 'resume', '本轨已恢复') : act(track, 'pause', '本轨已暂停')),
+            !track.builtin && button('归档轨道', () => act(track, 'archive', '轨道已归档', 'general')),
+            button('立即唤醒', () => mutate('/control', 'POST', { action: 'wake_now' }, '已提交本轨唤醒请求'), {
+              className: 'pa-primary', disabled: busy || !!paused || !track.enabled || runtime.paused || !!runtime.running_run_id
+            }))),
+        track.purpose && muted(track.purpose),
+        editor && h(TrackForm, { key: editor, track: editor === 'edit' ? track : null, mutate, close: () => setEditor(null) })),
+      archived.length > 0 && h('details', null, h('summary', null, '已归档 (' + archived.length + ')'),
+        ...archived.map(t => h('div', { className: 'pa-actions', key: t.id }, t.display_name, muted(t.id),
+          muted(stamp(t.deleted_at)), button('恢复归档', () => act(t, 'unarchive', '轨道已恢复', t.id), { disabled: busy || !track })))));
+  }
 
   function SetupWizard({ data, mutate, writing }) {
     const { setup, delivery, policy, sources } = data;
@@ -408,6 +505,7 @@
   function Policy({ data, save }) {
     // Keep only edits locally so polling can update untouched fields.
     const [draft, setDraft] = useState({});
+    const fields = data.track_id && data.track_id !== 'general' ? localPolicyFields : policyFields;
     const current = { ...data.policy, tick_seconds: data.schedule.tick_seconds, ...draft };
     const edit = key => event => setDraft({ ...draft, [key]: event.target.value });
     async function apply(event) {
@@ -424,7 +522,7 @@
       area('pa-grid',
         field('调度模式', h('select', { value: current.mode, onChange: edit('mode') },
           h('option', { value: 'pressure' }, '压力驱动'), h('option', { value: 'heartbeat' }, '周期心跳'))),
-        ...policyFields.map(([key, label, min, max]) => h('label', { key, className: 'pa-field' }, label,
+        ...fields.map(([key, label, min, max]) => h('label', { key, className: 'pa-field' }, label,
           h('input', { name: key, type: min == null ? 'text' : 'number', min, max, required: true,
             step: min == null ? undefined : 1, value: current[key], onChange: edit(key) })))),
       h('div', null, h('button', { type: 'submit', className: 'pa-primary', disabled: !Object.keys(draft).length }, '保存策略')));
@@ -459,18 +557,14 @@
         area('pa-actions', submit('添加 RSS 源'))));
   }
 
-  function Settings({ data, mutate }) {
+  function GlobalSettings({ data, save, mutate }) {
     const [target, setTarget] = useState(null);
     const { delivery } = data;
-    const save = patch => mutate('/config', 'PUT', patch, '配置已保存');
-    const toggle = (label, checked, change) => h('label', { className: 'pa-toggle' },
-      h('input', { type: 'checkbox', checked, onChange: e => change(e.target.checked) }), label);
     async function applyTarget(event) {
       event.preventDefault();
       if (target !== null && await save({ delivery: { delivery_target: target.trim() } })) setTarget(null);
     }
-    return section('推送渠道与配置', null,
-      h('h3', null, '推送渠道'),
+    return area('pa-stack', h('h3', null, '全局推送渠道'),
       area('pa-actions', badge(delivery.dry_run ? '观察模式 · dry-run' : '真实推送 · live', delivery.dry_run ? '' : 'good'),
         muted('待发送 ' + (delivery.queue?.pending || 0) + ' · 回执待确认 ' +
           ((delivery.queue?.uncertain || 0) + (delivery.queue?.sending || 0))),
@@ -491,11 +585,19 @@
       area('pa-actions', button('重新同步 default 配置到 proactive',
         () => mutate('/setup', 'POST', { inherit_default_model: true }, '已同步 default 配置'))),
       area('pa-card', h('h3', null, '记忆继承与外部同步'),
-      muted('上次继承 ' + stamp(data.last_memory_inherit_at)),
-      button('从 default 继承记忆快照', () => mutate('/inherit-memory', 'POST', {}, '已继承记忆快照')),
-      muted('待整合 ' + data.sync_inbox.pending_count + ' 条 · 已整合 ' + data.sync_inbox.consumed_count +
-        ' 条 · 最近投递 ' + stamp(data.sync_inbox.last_pushed_at)),
-      h('details', null, h('summary', null, '主 Agent Cron 双向同步提示词模板'), h('p', null, cronTemplate))),
+        muted('上次继承 ' + stamp(data.last_memory_inherit_at)),
+        button('从 default 继承记忆快照', () => mutate('/inherit-memory', 'POST', {}, '已继承记忆快照')),
+        muted('待整合 ' + data.sync_inbox.pending_count + ' 条 · 已整合 ' + data.sync_inbox.consumed_count +
+          ' 条 · 最近投递 ' + stamp(data.sync_inbox.last_pushed_at)),
+        h('details', null, h('summary', null, '主 Agent Cron 双向同步提示词模板'), h('p', null, cronTemplate))));
+  }
+
+  function Settings({ data, mutate, track }) {
+    const save = patch => mutate('/config', 'PUT', patch, '配置已保存');
+    const toggle = (label, checked, change) => h('label', { className: 'pa-toggle' },
+      h('input', { type: 'checkbox', checked, onChange: e => change(e.target.checked) }), label);
+    return section('推送与配置', track && badge(deliveryLabel(track.policy)),
+      (!track || track.id === 'general') && h(GlobalSettings, { data, mutate, save }),
       h('h3', null, 'RSS 订阅源'), h(SourceForm, { mutate }), ...Object.entries(data.sources).map(([key, source]) =>
         h('div', { key, className: 'pa-source' },
           toggle(key, source.enabled, checked => save({ sources: { [key]: checked } })),
@@ -540,9 +642,18 @@
   }
 
   const workspaces = [['overview', '概览与压力', Overview], ['ideas', '灵感看板', Ideas], ['items', '事项与笔记', Items],
-    ['config', '推送与配置', Settings], ['records', '状态与日志', Records]];
+    ['findings', '研究发现', Findings], ['config', '推送与配置', Settings], ['records', '状态与日志', Records]];
 
-  function ProactivePage({ request }) {
+  function ProactivePage({ request: rest }) {
+    const [trackId, setTrackId] = useState('general');
+    const request = useCallback(async (path, options) => {
+      const global = path === '/tracks' || path.startsWith('/tracks/') ||
+        (path === '/control' && options?.body?.action !== 'wake_now');
+      const query = trackId === 'general' || global ? '' : (path.includes('?') ? '&' : '?') + 'track=' + encodeURIComponent(trackId);
+      const result = await rest(path + query, options);
+      if (path === '/state' && (result.track_id || 'general') !== trackId) throw Error('返回的轨道与所选轨道不符，请重试');
+      return result;
+    }, [rest, trackId]);
     const state = useRead(request, '/state', 30000);
     const [workspace, setWorkspace] = useState('overview');
     const [revision, setRevision] = useState(0);
@@ -554,15 +665,21 @@
       setRevision(n => n + 1);
       return state.reload();
     }
-    async function mutate(path, method, body, message) {
-      if (lock.current || state.error) return false;
+    function select(id) {
+      if (lock.current || id === trackId) return;
+      setNotice(null);
+      setTrackId(id);
+    }
+    async function mutate(path, method, body, message, nextTrack) {
+      if (lock.current || busy || !data) return false;
       lock.current = true;
       setWriting(true);
       setNotice(null);
       try {
         const result = await request(path, { method, body });
         setNotice({ message: result?.needs_gateway_restart ? message + '。重启一次 Gateway 即可生效。' : message });
-        await refresh();
+        if (nextTrack && nextTrack !== trackId) setTrackId(nextTrack);
+        else await refresh();
         return true;
       } catch (error) {
         setNotice({ error: true, message: errorText(error) });
@@ -572,19 +689,24 @@
         setWriting(false);
       }
     }
-    const data = state.data;
-    const ready = data?.setup.initialized;
+    // Keep the selector usable while loading. Never bind the previous snapshot or its drafts to a new request scope.
+    const data = state.request === request ? state.data : null;
+    const tracks = state.data?.tracks;
+    const track = data?.tracks?.find(t => t.id === trackId);
+    const ready = data && (trackId !== 'general' || data.setup.initialized);
     const View = workspaces.find(([id]) => id === workspace)[2];
     return h('main', { className: rootClass, lang: 'zh-CN' }, pageStyles,
       area('pa-content',
         h('header', { className: 'pa-header' }, h('h1', null, '主动调度'),
-          h('p', null, '管理后台研究、灵感与待办事项，掌握下一次调度的时机。')),
+          !tracks?.length && h('p', null, '管理后台研究、灵感与待办事项，掌握下一次调度的时机。')),
+        tracks?.length > 0 && state.data.setup.initialized && h(TrackManager, {
+          key: trackId, tracks, track, trackId, runtime: data?.runtime, select, mutate, busy, writing }),
         state.error && h(ReadError, { label: '读取调度状态', error: state.error, retry: refresh }),
         notice && h('div', { className: notice.error ? 'pa-error' : 'pa-notice', role: notice.error ? 'alert' : 'status' }, notice.message),
         !data && !state.error && empty('正在读取调度状态…'),
-        ready && h(Navigation, { data, workspace, setWorkspace, mutate, busy, refresh }),
-        data && h('fieldset', { className: 'pa-controls', disabled: busy, 'aria-busy': writing },
-          ready ? h(View, { data, received: state.received, mutate, request, revision }) : h(SetupWizard, { data, mutate, writing }))));
+        ready && h(Navigation, { data, track, workspace, setWorkspace, mutate, busy, refresh }),
+        data && h('fieldset', { key: trackId, className: 'pa-controls', disabled: busy, 'aria-busy': writing },
+          ready ? h(View, { data, track, received: state.received, mutate, request, revision }) : h(SetupWizard, { data, mutate, writing }))));
   }
 
   function DashboardPage() {

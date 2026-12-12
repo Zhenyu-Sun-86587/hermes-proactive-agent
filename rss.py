@@ -124,15 +124,16 @@ def fetch(url):
 def poll(engine, now=None, fetch_feed=fetch):
     """Reserve the poll slot first and recheck pause/source state at commit."""
     now = time() if now is None else now
+    tid = engine.store.track_id
     for name, source in engine.sources().items():
         with engine.store.transaction() as db:
-            if engine.store.get("paused", False):
+            if engine.store.is_paused():
                 return
-            epoch = engine.store.get("generation", 0)
+            epoch = engine.store.get("generation", 0) if tid == "general" else engine.store.track(tid)["generation"]
             claimed = db.execute(
-                "UPDATE feeds SET last_poll=? WHERE name=? AND enabled=1 "
+                "UPDATE feeds SET last_poll=? WHERE track_id=? AND name=? AND enabled=1 "
                 "AND (last_poll IS NULL OR last_poll<=?)",
-                (now, name, now - POLL_INTERVAL),
+                (now, tid, name, now - POLL_INTERVAL),
             ).rowcount
         if not claimed:
             continue
@@ -142,3 +143,21 @@ def poll(engine, now=None, fetch_feed=fetch):
             engine.store.log("rss.failure", {"source": name, "error": str(exc)}, now)
             continue
         engine.ingest(name, entries, now, epoch)
+
+
+def poll_all(store, now=None, fetch_feed=fetch):
+    """Poll enabled feeds across all active business tracks without cross-track leakage."""
+    from .engine import Engine, track_policy
+
+    if store.get("paused", False):
+        return
+    rows = store.db.execute(
+        "SELECT id FROM tracks WHERE kind='business' AND deleted_at IS NULL AND enabled=1 AND paused=0"
+    ).fetchall()
+    for row in rows:
+        tstore = store.for_track(row["id"])
+        tengine = Engine(tstore, track_policy(tstore))
+        if now is None and fetch_feed is fetch:
+            poll(tengine)
+        else:
+            poll(tengine, now=now, fetch_feed=fetch_feed)

@@ -156,6 +156,13 @@
 .pa-page :is(.pa-error,.pa-notice)::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--pa-red); }
 .pa-page .pa-notice::before { background: var(--pa-green); }
 .pa-page .pa-table-scroll { overflow: auto; max-height: 24rem; }
+.pa-page .pa-tracks { display: grid; gap: 12px; }
+.pa-page .pa-track-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 10px; }
+.pa-page .pa-track-list > button {
+  display: grid; align-content: start; gap: 4px; text-align: left; padding: 12px 14px;
+  background: var(--pa-surface); border: 1px solid var(--pa-line); border-radius: 10px;
+}
+.pa-page .pa-track-list > button[aria-pressed=true] { border-color: var(--pa-action); background: var(--pa-soft); }
 .pa-page table { border-collapse: collapse; width: 100%; font-size: 13px; }
 .pa-page th, .pa-page td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--pa-line); }
 @container (max-width: 820px) {

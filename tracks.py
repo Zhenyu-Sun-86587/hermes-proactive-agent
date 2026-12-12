@@ -15,7 +15,7 @@ from hermes_cli.config import load_config_readonly
 
 
 from . import memory_sync, outbox
-from .engine import MOTIVES
+from .engine import MOTIVES, effective_delivery_mode, track_policy
 from .store import IDEA_LIMIT
 
 NOTE_THRESHOLD = 3600
@@ -72,7 +72,8 @@ WORK_SCHEMA = {
             "text": {"type": "string"}, "title": {"type": "string"},
             "report": {"type": "string", "maxLength": 2000},
             **{key: {"type": "array", "items": {"type": "string"}}
-               for key in ("keywords", "tags", "rss_sources")},
+               for key in ("keywords", "tags", "rss_sources", "citations")},
+            "origin": {"type": "object"},
             "goal": {"type": "string"}, "at": {"type": "string"}, "purpose": {"type": "string"},
             "name": {"type": "string"}, "enabled": {"type": "boolean"},
             "labels": {"type": "object", "additionalProperties": {"enum": sorted(LABELS)}},
@@ -173,12 +174,12 @@ def _clip(text, byte_limit):
 
 
 def read_digest(store, name):
-    path = store.data_dir / {"interests": "interests.md", "knowledge": "knowledge.md"}[name]
+    path = memory_sync.path_for(store, {"interests": "interests.md", "knowledge": "knowledge.md"}[name])
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
 def _write_digest(store, name, text):
-    path = store.data_dir / (name + ".md")
+    path = memory_sync.path_for(store, name + ".md")
     memory_sync.write(path, text.strip() + "\n")
 
 
@@ -246,8 +247,11 @@ def _review(ctx, engine, run, payload, *, report=False):
 
 
 def _brief(item):
-    return {"id": item["id"], "title": _clip(item["title"], 120),
-            "attention": item["attention"], "deadline": item["deadline"]}
+    brief = {"id": item["id"], "title": _clip(item["title"], 120),
+             "attention": item["attention"], "deadline": item["deadline"]}
+    if item.get("origin"):
+        brief["origin"] = item["origin"]
+    return brief
 
 
 def _responsibilities(store, offset):
@@ -282,7 +286,16 @@ def foreground_prompt(ctx, store, engine, run):
                 recent[key] = [_clip(line, 360) for line in lines[-3:]]
         responsibilities = (_responsibilities(store, 0) if target_items
                             else {"count": len(store.status()["responsibilities"]), "items": []})
+        track_row = store.track()
+        dmode = effective_delivery_mode(store, engine.policy)
         context = {
+            "track": {
+                "id": track_row["id"],
+                "display_name": track_row["display_name"],
+                "purpose": track_row["purpose"],
+                "guidance": track_row["guidance"],
+                "delivery_mode": dmode,
+            },
             "time": datetime.now(timezone.utc).isoformat(),
             "local_time": local_now.strftime("%Y-%m-%d %H:%M (%A)"),
             "timezone": engine.policy.timezone,
@@ -298,17 +311,31 @@ def foreground_prompt(ctx, store, engine, run):
             "interests": _clip(read_digest(store, "interests"), 800),
             "knowledge": _clip(read_digest(store, "knowledge"), 800),
         }
-    return FOREGROUND + "\n\nContext records:\n" + _context_json(ctx, context)
+    prefix = ""
+    if store.track_id != "general":
+        parts = [f"Track: {track_row['display_name']} ({track_row['id']})."]
+        if track_row["purpose"]:
+            parts.append(f"Purpose: {track_row['purpose']}")
+        if track_row["guidance"]:
+            parts.append(f"Guidance: {track_row['guidance']}")
+        if dmode == "silent":
+            parts.append("Delivery mode is SILENT: do NOT send messages to the user; save all verified conclusions via append(kind='finding', citations=[...]).")
+        prefix = "\n".join(parts) + "\n\n"
+    return prefix + FOREGROUND + "\n\nContext records:\n" + _context_json(ctx, context)
 
 
 def foreground_action(store, engine, run_id, args, send):
     """The native tool's caller supplies the run identity. No model-provided run ID is used."""
     action = args["action"]
+    dmode = effective_delivery_mode(store, engine.policy)
     with store.transaction():
         if not engine.is_current(run_id):
             raise ValueError("foreground run stopped")
-        run = store.db.execute("SELECT track,members FROM runs WHERE id=?", (run_id,)).fetchone()
-        if run["track"] != "foreground" or store.get("release:" + run_id) is not None:
+        run = store.db.execute(
+            "SELECT track,members,track_id FROM runs WHERE id=? AND track_id=?",
+            (run_id, store.track_id),
+        ).fetchone()
+        if not run or run["track"] != "foreground" or store.get("release:" + run_id) is not None:
             raise ValueError("this run is not accepting foreground actions")
         if action == "finish":
             members = json.loads(run["members"])
@@ -319,12 +346,15 @@ def foreground_action(store, engine, run_id, args, send):
             report = args.get("report", "").strip()
             if len(report) > 2000:
                 raise ValueError("report exceeds 2000 characters")
-            if report and not _submitted(store, run_id):
+            if report and dmode != "silent" and not _submitted(store, run_id):
                 outbox.enqueue(store, run_id, report)
             store.set("release:" + run_id, labels)
             return {"finished": True}
+        if action == "send" and dmode == "silent":
+            store.log("delivery.skipped", {"run": run_id, "reason": "silent"})
+            return {"sent": False, "reason": "silent"}
         if action != "send":
-            result = _act(store, engine, args)
+            result = _act(store, engine, args, run_id=run_id)
             detail = {"action": action, "id": args.get("id"), "run": run_id}
             if action == "append" and args["kind"] == "finding":
                 detail["finding"] = _clip(" ".join(args["text"].split()), 520)
@@ -337,26 +367,30 @@ def foreground_action(store, engine, run_id, args, send):
 
 def _submitted(store, run_id):
     return store.db.execute(
-        "SELECT 1 FROM events WHERE kind IN ('delivery.sent','delivery.queued') "
-        "AND json_extract(detail,'$.run')=? LIMIT 1", (run_id,)).fetchone() is not None
+        "SELECT 1 FROM events WHERE track_id=? AND kind IN ('delivery.sent','delivery.queued') "
+        "AND json_extract(detail,'$.run')=? LIMIT 1",
+        (store.track_id, run_id),
+    ).fetchone() is not None
 
 
 def queue_findings(store, run, *, interrupted):
     """Give persisted findings a delivery path even when the model omits its report."""
-    if _submitted(store, run.id) or store.get("dry_run", True) or not store.get("delivery_target"):
+    if effective_delivery_mode(store, track_policy(store)) != "live":
+        return
+    if _submitted(store, run.id) or not store.get("delivery_target"):
         return
     rows = store.db.execute("""
         SELECT json_extract(detail,'$.finding') FROM events
-        WHERE kind='foreground_action' AND json_extract(detail,'$.run')=?
+        WHERE track_id=? AND kind='foreground_action' AND json_extract(detail,'$.run')=?
           AND json_extract(detail,'$.finding') IS NOT NULL
         ORDER BY id DESC LIMIT 3
-    """, (run.id,)).fetchall()
+    """, (store.track_id, run.id)).fetchall()
     if rows:
         heading = "研究中断前保存的发现" if interrupted else "本次研究保存的发现"
         outbox.enqueue(store, run.id, heading + "\n" + "\n".join(f"• {row[0]}" for row in reversed(rows)))
 
 
-def _act(store, engine, command):
+def _act(store, engine, command, *, run_id=None):
     action = command["action"]
     if action == "search":
         return [{"source": e["source"], "title": e["title"], "link": e["link"],
@@ -376,12 +410,18 @@ def _act(store, engine, command):
         text = command["text"]
         if kind in {"failed", "excluded"}:
             text = " ".join(text.splitlines())  # Each protected line survives compaction verbatim.
-        return store.append_note(command["id"], f"- [{kind}] {text}")
+        return store.append_note(
+            command["id"], f"- [{kind}] {text}",
+            kind=kind, run_id=run_id, citations=command.get("citations", ()),
+        )
     if action == "idea":
-        return store.add_idea(command["text"], tags=command.get("tags", ()))
+        return store.add_idea(command["text"], tags=command.get("tags", ()), origin=command.get("origin"))
     if action == "explore":
-        return store.find_or_create_exploration(command["title"], keywords=command.get("keywords", ()),
-                                                tags=command.get("tags", ()), rss_sources=command.get("rss_sources", ()))
+        return store.find_or_create_exploration(
+            command["title"], keywords=command.get("keywords", ()),
+            tags=command.get("tags", ()), rss_sources=command.get("rss_sources", ()),
+            origin=command.get("origin"),
+        )
     if action == "close":
         return store.close_exploration(command["id"], command["goal"])
     if action == "schedule":
@@ -406,9 +446,9 @@ def _note_parts(note):
 
 def _long_note(store):
     rows = store.db.execute("""
-        SELECT id,note FROM items WHERE goal='open' AND attention!='paused' AND length(note)>?
+        SELECT id,note FROM items WHERE track_id=? AND goal='open' AND attention!='paused' AND length(note)>?
         ORDER BY length(note) DESC
-    """, (NOTE_THRESHOLD,))
+    """, (store.track_id, NOTE_THRESHOLD))
     for row in rows:
         if len(_note_parts(row["note"])[1]) > NOTE_THRESHOLD:
             return row["id"], row["note"]
@@ -525,9 +565,9 @@ def _housekeeping(ctx, store, engine, run, send):
     # Activity from the owner counts even while an item is waiting or paused.
     last_contact = {r[0]: r[1] for r in store.db.execute("""
         SELECT json_extract(detail,'$.id'),max(at) FROM events
-        WHERE kind IN ('user_control','responsibility_mentioned')
+        WHERE track_id=? AND kind IN ('user_control','responsibility_mentioned')
         GROUP BY json_extract(detail,'$.id')
-    """)}
+    """, (store.track_id,))}
     stale = [_brief(i) for i in store.status()["responsibilities"]
              if max(i["created_at"], last_contact.get(i["id"], 0)) < cutoff - 14 * 86400]
     authority = _fit_rows(authority[::-1], room // 6)
@@ -558,8 +598,10 @@ def _housekeeping(ctx, store, engine, run, send):
         for idea_id in response["discard_ideas"]:
             if idea_id in known:
                 store.discard_idea(idea_id, reviewed=known[idea_id])
+        pol = getattr(engine, "policy", None) or track_policy(store)
+        idea_cap = pol.idea_limit
         for idea in response["new_ideas"]:
-            if idea.strip() and len(store.ideas()) < IDEA_LIMIT:
+            if idea.strip() and len(store.ideas()) < idea_cap:
                 store.add_idea(idea)
         append = response["memory_append"].strip()
         if append:
@@ -579,7 +621,8 @@ def _housekeeping(ctx, store, engine, run, send):
                     row.update(status="consumed", consumed_at=time.time())
             memory_sync.save_inbox(store, rows)
         store.log("housekeeping", {"inbox_consumed": len(processed), "interests_updated": updated, "reviewed_item": item_id})
-    if should_report:
+    pol = getattr(engine, "policy", None) or track_policy(store)
+    if should_report and pol.period_report and effective_delivery_mode(store, pol) != "silent":
         # Global notes and ideas are appropriate maintenance inputs, but can describe
         # work already delivered. Only the interval ledger enters the report request.
         coverage = _coverage(store, store.get("last_report_at", 0), cutoff)

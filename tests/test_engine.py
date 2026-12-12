@@ -492,14 +492,19 @@ def test_broad_feed_requires_keyword_hit_and_releases_skip_canary(engine):
 
 
 def test_custom_rss_crud_migration_and_ssrf_guard(tmp_path):
-    # Legacy feeds table without url/high/broad/exclude_keywords migrates cleanly.
-    with Store(tmp_path / "legacy") as store:
-        store.db.executescript("""
+    # Legacy feeds table without url/high/broad/exclude_keywords migrates cleanly on Store upgrade.
+    import sqlite3
+
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(legacy_dir / "data.db") as raw:
+        raw.executescript("""
             CREATE TABLE feeds(name TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1,
                                baseline INTEGER NOT NULL DEFAULT 0, last_poll REAL, observed REAL,
                                pending INTEGER NOT NULL DEFAULT 0);
             INSERT INTO feeds(name, enabled) VALUES ('hacker-news', 1), ('hermes-releases', 0);
         """)
+    with Store(legacy_dir) as store:
         engine = Engine(store, now=0)
         records = engine.source_records()
         assert records["hacker-news"]["url"] == "https://news.ycombinator.com/rss" and records["hacker-news"]["broad"]

@@ -1,4 +1,5 @@
 """Explicit memory exchange between the isolated worker and its callers."""
+import hashlib
 import json
 import math
 import sqlite3
@@ -9,14 +10,39 @@ from time import time
 from uuid import uuid4
 
 from . import setup
+from .store import validate_origin
 
 NATIVE = ("MEMORY.md", "USER.md")
 DIGESTS = ("interests.md", "knowledge.md")
 INBOX = ("sync_inbox.md", "sync_inbox.json")
 
 
+def _identifier(value, field):
+    if not isinstance(value, str) or not value.strip() or len(value) > 256 or not value.isprintable():
+        raise ValueError(f"invalid {field}")
+    return value.strip()
+
+
+def _scope(store, track_id, track):
+    if track_id is not None and track is not None and track != track_id:
+        raise ValueError("track and track_id disagree")
+    value = track if track_id is None else track_id
+    return store.track_id if value is None else _identifier(value, "track_id")
+
+
+def _within(root, relative):
+    relative = Path(relative)
+    path = root / relative
+    if relative.is_absolute() or ".." in relative.parts or path.resolve() != root.resolve() / relative:
+        raise ValueError("memory path must stay within the isolated profile")
+    return path
+
+
 def worker_home(store):
-    return store.data_dir.parents[1] / "profiles" / setup.WORKER
+    profile = store.worker_profile
+    if store.track_id != "general" and profile == setup.WORKER:
+        raise ValueError("missing isolated worker profile")
+    return setup._worker_home(store.data_dir.parents[1], profile)
 
 
 def epoch(value):
@@ -33,18 +59,17 @@ def epoch(value):
 
 
 def worker_path(store, relative):
-    home = worker_home(store)
-    path = home / relative
-    if path.resolve() != home.resolve() / relative:
-        raise ValueError("worker memory path must stay within the isolated profile")
-    return path
+    return _within(worker_home(store), relative)
 
 
 def path_for(store, name):
     if name in NATIVE:
         return worker_path(store, Path("memories") / name)
     if name in DIGESTS + INBOX:
-        return store.data_dir / name
+        relative = store.track_dir.relative_to(store.data_dir)
+        if not relative.parts and store.track_id != "general":
+            raise ValueError("missing isolated track directory")
+        return _within(store.data_dir, relative / name)
     raise ValueError("unknown memory file")
 
 
@@ -58,7 +83,8 @@ def contents(path):
 
 
 def inbox(store):
-    return json.loads(contents(path_for(store, INBOX[1])) or "[]")
+    rows = store.db.execute("SELECT payload_json FROM sync_inbox WHERE track_id=? ORDER BY seq", (store.track_id,))
+    return [json.loads(row[0]) for row in rows]
 
 
 def summary(store):
@@ -69,46 +95,114 @@ def summary(store):
                 last_consumed_at=max((r["consumed_at"] for r in rows if r["consumed_at"]), default=None))
 
 
-def save_inbox(store, rows):
-    rows = [r for i, r in enumerate(rows) if i >= len(rows) - 50 or r["status"] == "pending"]
+def _inbox_views(rows):
     blocks = ["# Sync inbox"]
     for row in rows:
         blocks.append(f"## {row['status']} · {row['source']} · {row['id']}\n\n{row['summary']}")
-        for key in ("created_at", "consumed_at", "last_user_active_at", "topics", "ideas", "memory_notes"):
-            if row[key]:
+        for key in ("track_id", "source_kind", "event_id", "origin", "created_at", "consumed_at",
+                    "last_user_active_at", "topics", "ideas", "memory_notes"):
+            if row.get(key):
                 blocks.append(f"{key}: {row[key]}")
-    write(path_for(store, INBOX[0]), "\n\n".join(blocks) + "\n")
-    write(path_for(store, INBOX[1]), json.dumps(rows, ensure_ascii=False, indent=2))
+    return {INBOX[0]: "\n\n".join(blocks) + "\n", INBOX[1]: json.dumps(rows, ensure_ascii=False, indent=2)}
+
+
+def save_inbox(store, rows):
+    """Merge acknowledgements without losing concurrent pushes or reopening old drops."""
+    with store.transaction():
+        for row in rows:
+            if row.get("track_id", store.track_id) != store.track_id or row["status"] not in ("pending", "consumed"):
+                raise ValueError("invalid inbox row")
+            store.db.execute("""
+                INSERT INTO sync_inbox(id,track_id,source,event_id,status,created_at,payload_json)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status='consumed',
+                  payload_json=json_set(payload_json,'$.status','consumed','$.consumed_at',?)
+                WHERE track_id=excluded.track_id AND status='pending' AND excluded.status='consumed'
+            """, (row["id"], store.track_id, row["source"], row.get("event_id"), row["status"],
+                  row["created_at"], json.dumps(row, ensure_ascii=False), row["consumed_at"]))
+        store.db.execute("""
+            DELETE FROM sync_inbox WHERE seq IN (
+                SELECT seq FROM sync_inbox WHERE track_id=? AND status='consumed'
+                ORDER BY json_extract(payload_json,'$.consumed_at') DESC, seq DESC LIMIT -1 OFFSET 50)
+        """, (store.track_id,))
+        for name, text in _inbox_views(inbox(store)).items():
+            write(path_for(store, name), text)
+
+
+def _check_source(source, source_kind, origin):
+    # An external relay may preserve our provenance while changing its own source.
+    markers = [source, source_kind, *(origin.get(k) for k in
+               ("source", "source_kind", "system", "kind", "producer", "profile"))]
+    for marker in markers:
+        if isinstance(marker, str):
+            name = marker.strip().casefold().replace("-", "_")
+            if name in ("proactive", "export_since", "hermes_proactive_agent") or name.startswith(
+                    ("proactive_", "proactive:", "proactive.")):
+                raise ValueError("sync loop: cannot ingest proactive output")
 
 
 def push_sync(store, engine, summary, topics=None, ideas=None, memory_notes=None,
-              last_user_active_at=None, source="external"):
+              last_user_active_at=None, source="default", *, track_id=None, track=None,
+              idempotency_key=None, origin=None, source_kind=None, event_id=None):
     from .gateway_loop import request_tick
+    scope = _scope(store, track_id, track)
+    if scope in ("*", "housekeeping"):
+        raise ValueError("push_sync requires a single business track")
+    source = _identifier(source, "source")
+    origin = validate_origin(origin)
+    if source_kind is not None:
+        source_kind = _identifier(source_kind, "source_kind")
+    _check_source(source, source_kind, origin or {})
+    if event_id is not None and idempotency_key is not None and event_id != idempotency_key:
+        raise ValueError("event_id and idempotency_key disagree")
+    if event_id is None:
+        event_id = idempotency_key
+    if event_id is not None:
+        event_id = _identifier(event_id, "event_id")
     active = epoch(last_user_active_at) if last_user_active_at is not None else None
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("summary required")
-    row = dict(id=uuid4().hex, status="pending", consumed_at=None, source=source, summary=summary,
-               last_user_active_at=active)
+    row = dict(track_id=scope, source=source, source_kind=source_kind, event_id=event_id,
+               idempotency_key=event_id, origin=origin, summary=summary, last_user_active_at=active)
     for key, values in (("topics", topics), ("ideas", ideas), ("memory_notes", memory_notes)):
         if values is not None and (not isinstance(values, list) or not all(isinstance(s, str) for s in values)):
             raise ValueError(f"{key} requires a list of strings")
         row[key] = values or []
     with store.transaction():
-        now = row["created_at"] = time()
-        newer_activity = active is not None and active > (store.get("last_chat") or 0)
-        paused = store.get("paused")
-        if newer_activity:
+        store = store.for_track(scope)
+        inbox_id = uuid4().hex
+        if event_id is not None:
+            digest = hashlib.sha256(json.dumps(row, sort_keys=True, allow_nan=False).encode()).hexdigest()
+            key = (scope, source, event_id)
+            prior = store.db.execute("""
+                SELECT k.digest,k.inbox_id,i.payload_json FROM sync_keys k LEFT JOIN sync_inbox i ON i.id=k.inbox_id
+                WHERE k.track_id=? AND k.source=? AND k.event_id=?
+            """, key).fetchone()
+            if prior:
+                if prior["digest"] != digest:
+                    raise ValueError("idempotency conflict: event_id reused with different content")
+                previous = json.loads(prior["payload_json"]) if prior["payload_json"] else dict(
+                    row, id=prior["inbox_id"], status="consumed")
+                return dict(previous, duplicate=True)
+            store.db.execute("INSERT INTO sync_keys(track_id,source,event_id,digest,inbox_id) VALUES(?,?,?,?,?)",
+                             (*key, digest, inbox_id))
+        engine = engine.for_track(scope)
+        now = time()
+        row.update(id=inbox_id, status="pending", consumed_at=None, created_at=now)
+        chat = scope == "general" and source in ("default", "api", "cli")
+        paused = store.is_paused()
+        if chat and active is not None and active > (store.get("last_chat") or 0):
             if not paused:
                 engine._advance(min(active, now))
             store.set("last_chat", active)
-        if not paused:
+        if chat and not paused:
             engine._advance(now)
         if not paused and engine.policy.mode != "heartbeat":
-            for motive, amount in (("anticipation", 12), ("reflection", 8), ("care", 6)):
-                store.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 WHERE name=?",
-                                 (amount, motive))
+            store._pulse_motive("anticipation", 12)
+            store._pulse_motive("reflection", 8)
+            if chat:
+                store._pulse_motive("care", 6)
         engine.record_pressure(now, force=True)
-        save_inbox(store, [*inbox(store), row])
+        save_inbox(store, [row])
         store.log("sync.pushed", {"id": row["id"]}, now)
     request_tick(store)
     return row
@@ -119,6 +213,8 @@ def read_db(path):
 
 
 def inherit_memory(store):
+    if store.track_id != "general":
+        raise ValueError("only general can inherit default memory")
     with store.transaction():
         worker = worker_home(store)
         root = store.data_dir.parents[1]
@@ -156,7 +252,7 @@ def inherit_memory(store):
             if "holographic" in target.get("disabled", []):
                 target["disabled"].remove("holographic")
             plugin = root / "plugins/holographic"
-            link = worker / "plugins/holographic"
+            link = worker_path(store, "plugins") / "holographic"
             if plugin.is_dir() and not link.exists():
                 link.parent.mkdir(exist_ok=True)
                 link.symlink_to(plugin, target_is_directory=True)
@@ -224,6 +320,8 @@ def file_info(path):
 def memory_read(store, name=None, since=None, query=None, limit=30):
     if name == "facts":
         return facts(store, since, query, limit)
+    if name in INBOX:
+        return dict(name=name, content=_inbox_views(inbox(store))[name])
     if name is not None:
         return dict(name=name, content=contents(path_for(store, name)))
     path = worker_path(store, "memory_store.db")
@@ -246,26 +344,165 @@ def memory_write(store, name, content, mode="replace"):
     return file_info(path)
 
 
-def export_since(store, since=None, ack=False):
-    with store.transaction(read_only=not ack):
-        since = epoch(since) if since is not None else store.get("export_cursor", 0)
-        cursor = time()
-        items = [dict(r, is_user_responsibility=bool(r["is_user_responsibility"])) for r in store.db.execute(
-            "SELECT id,title,goal,attention,is_user_responsibility,updated_at,note FROM items "
-            "WHERE updated_at>? ORDER BY updated_at,id", (since,))]
+def export_since(store, since=None, ack=False, *, track_id=None, track=None, consumer=None, cursor=None, limit=200):
+    scope = _scope(store, track_id, track)
+    if scope in ("*", "housekeeping"):
+        raise ValueError("export_since requires a single business track")
+    if consumer is not None:
+        consumer = _identifier(consumer, "consumer")
+    if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0):
+        raise ValueError("cursor must be a non-negative integer")
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 1000):
+        raise ValueError("limit must be between 1 and 1000")
+    write_needed = bool(ack or consumer is not None)
+    with store.transaction(read_only=not write_needed):
+        scoped = store.for_track(scope)
+        now = time()
+        since_ts = epoch(since) if since is not None else scoped.get("export_cursor", 0)
+        cursor_seq = cursor
+        if consumer is not None:
+            row = scoped.db.execute(
+                "SELECT cursor_seq FROM export_cursors WHERE consumer=? AND scope=?",
+                (consumer, scope),
+            ).fetchone()
+            if cursor_seq is None:
+                cursor_seq = row["cursor_seq"] if row else 0
+            if since is None and cursor is None:
+                since_ts = 0 if cursor_seq == 0 else since_ts
+        change_rows = scoped.db.execute(
+            "SELECT seq,entity_type,entity_id,operation,payload_json,created_at FROM changes "
+            "WHERE track_id=? AND seq>? ORDER BY seq LIMIT ?",
+            (scope, cursor_seq or 0, limit or 200),
+        ).fetchall()
+        changes = [
+            dict(
+                seq=r["seq"],
+                entity_type=r["entity_type"],
+                entity_id=r["entity_id"],
+                operation=r["operation"],
+                payload=json.loads(r["payload_json"]) if r["payload_json"] else None,
+                created_at=r["created_at"],
+            )
+            for r in change_rows
+        ]
+        max_seq_row = scoped.db.execute("SELECT coalesce(max(seq),0) FROM changes WHERE track_id=?", (scope,)).fetchone()
+        latest_seq = max_seq_row[0] if max_seq_row else 0
+        next_cursor = changes[-1]["seq"] if changes else (cursor_seq if cursor_seq is not None else latest_seq)
+        has_more = bool(changes and changes[-1]["seq"] < latest_seq)
+
+        items = [
+            dict(
+                r,
+                is_user_responsibility=bool(r["is_user_responsibility"]),
+                origin=json.loads(r["origin"]) if r["origin"] else None,
+            )
+            for r in scoped.db.execute(
+                "SELECT id,track_id,title,goal,attention,is_user_responsibility,updated_at,note,origin FROM items "
+                "WHERE track_id=? AND updated_at>? ORDER BY updated_at,id",
+                (scope, since_ts),
+            )
+        ]
+        findings = [
+            dict(
+                r,
+                origin=json.loads(r["origin"]) if r["origin"] else None,
+                citations=json.loads(r["citations_json"]),
+                producer="proactive-agent",
+                author_type="ai",
+            )
+            for r in scoped.db.execute(
+                "SELECT id,track_id,item_id,run_id,kind,text,origin,citations_json,created_at FROM findings "
+                "WHERE track_id=? AND created_at>? ORDER BY id",
+                (scope, since_ts),
+            )
+        ]
+        for row in findings:
+            row.pop("citations_json", None)
+        ideas = [
+            scoped._idea(r)
+            for r in scoped.db.execute(
+                "SELECT * FROM ideas WHERE track_id=? AND coalesce(updated_at,created_at)>? ORDER BY id",
+                (scope, since_ts),
+            )
+        ]
         files = {}
         for name in NATIVE + DIGESTS:
-            path = path_for(store, name)
+            path = path_for(scoped, name)
             info = file_info(path)
-            if name in DIGESTS or (info["mtime"] or 0) > since:
+            if name in DIGESTS or (info["mtime"] or 0) > since_ts:
                 info["content"] = contents(path)
             files[name] = info
-        result = dict(since=since, cursor=cursor, items=items, digests={n[:-3]: files[n] for n in DIGESTS},
-                      memories={n: files[n] for n in NATIVE}, facts=facts(store, since),
-                      recent_runs=[dict(r) for r in store.db.execute("SELECT * FROM runs WHERE max(started,coalesce(ended,0))>? ORDER BY started", (since,))],
-                      deliveries=[dict(r) for r in store.db.execute("SELECT * FROM deliveries WHERE at>? ORDER BY at", (since,))],
-                      sync_inbox=summary(store))
-        if ack:
-            store.set("export_cursor", cursor)
-            store.log("export.acked", {"cursor": cursor})
+        result = dict(
+            track_id=scope,
+            consumer=consumer,
+            producer="proactive-agent",
+            author_type="ai",
+            since=since_ts,
+            cursor=now,
+            cursor_seq=cursor_seq or 0,
+            next_cursor=next_cursor,
+            has_more=has_more,
+            changes=changes,
+            items=items,
+            findings=findings,
+            ideas=ideas,
+            digests={n[:-3]: files[n] for n in DIGESTS},
+            memories={n: files[n] for n in NATIVE},
+            facts=facts(scoped, since_ts),
+            recent_runs=[
+                dict(r)
+                for r in scoped.db.execute(
+                    "SELECT * FROM runs WHERE track_id=? AND max(started,coalesce(ended,0))>? ORDER BY started",
+                    (scope, since_ts),
+                )
+            ],
+            deliveries=[
+                dict(r)
+                for r in scoped.db.execute(
+                    "SELECT * FROM deliveries WHERE track_id=? AND at>? ORDER BY at",
+                    (scope, since_ts),
+                )
+            ],
+            sync_inbox=summary(scoped),
+        )
+        if consumer is not None:
+            scoped.db.execute(
+                "INSERT INTO export_cursors(consumer,scope,cursor_seq,offered_seq,updated_at) VALUES(?,?,0,?,?) "
+                "ON CONFLICT(consumer,scope) DO UPDATE SET offered_seq=max(offered_seq,excluded.offered_seq),updated_at=excluded.updated_at",
+                (consumer, scope, next_cursor, now),
+            )
+            if ack:
+                scoped.db.execute(
+                    "UPDATE export_cursors SET cursor_seq=max(cursor_seq,?),updated_at=? WHERE consumer=? AND scope=?",
+                    (next_cursor, now, consumer, scope),
+                )
+                scoped.log("export.acked", {"consumer": consumer, "scope": scope, "cursor_seq": next_cursor}, now)
+        elif ack:
+            scoped.set("export_cursor", now)
+            scoped.log("export.acked", {"cursor": now}, now)
         return result
+
+
+def ack_export(store, *, consumer, track_id=None, track=None, cursor=None):
+    scope = _scope(store, track_id, track)
+    if scope in ("*", "housekeeping"):
+        raise ValueError("ack_export requires a single business track")
+    consumer = _identifier(consumer, "consumer")
+    if cursor is not None and (isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0):
+        raise ValueError("cursor must be a non-negative integer")
+    with store.transaction():
+        scoped = store.for_track(scope)
+        now = time()
+        row = scoped.db.execute(
+            "SELECT cursor_seq, offered_seq FROM export_cursors WHERE consumer=? AND scope=?",
+            (consumer, scope),
+        ).fetchone()
+        target = cursor if cursor is not None else (row["offered_seq"] if row else 0)
+        scoped.db.execute(
+            "INSERT INTO export_cursors(consumer,scope,cursor_seq,offered_seq,updated_at) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(consumer,scope) DO UPDATE SET cursor_seq=max(cursor_seq,excluded.cursor_seq),"
+            "offered_seq=max(offered_seq,excluded.offered_seq),updated_at=excluded.updated_at",
+            (consumer, scope, target, target, now),
+        )
+        scoped.log("export.acked", {"consumer": consumer, "scope": scope, "cursor_seq": target}, now)
+        return {"consumer": consumer, "track_id": scope, "cursor_seq": target, "acked": True}
