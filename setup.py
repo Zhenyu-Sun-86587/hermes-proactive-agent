@@ -239,7 +239,7 @@ def provision_worker(root, worker_name, *, model=None, provider=None, system_pro
     task = deepseek_review_task(config)
     if task is not None:
         extra = auxiliary.setdefault("proactive_housekeeping", {}).setdefault("extra_body", {})
-        extra.setdefault("max_tokens", 1500)
+        extra.setdefault("max_tokens", 2500)
         if not task.get("reasoning_effort") and "reasoning" not in extra:
             extra.setdefault("thinking", {"type": "disabled"})
     worker.parent.mkdir(parents=True, exist_ok=True)

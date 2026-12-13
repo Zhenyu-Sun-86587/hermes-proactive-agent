@@ -19,6 +19,11 @@ from .engine import MOTIVES, effective_delivery_mode, track_policy
 from .store import IDEA_LIMIT
 
 NOTE_THRESHOLD = 3600
+INTERESTS_STORAGE_CHARS = 6000
+KNOWLEDGE_STORAGE_BYTES = 6000
+DIGEST_PROMPT_BYTES = 3600
+HOUSEKEEPING_ROOM_MAX = 20000
+REVIEW_MAX_TOKENS = 2500
 LABELS = {"satisfied", "momentum", "no_progress", "blocked"}
 
 FOREGROUND = """Run a fresh autonomous research session for the user. Explore current interests,
@@ -206,7 +211,7 @@ def deepseek_review_task(config, *, chat_only=False):
 def _review_output_limit(available, config):
     task = deepseek_review_task(config)
     if task is None:
-        return min(1500, available)
+        return min(REVIEW_MAX_TOKENS, available)
     cap = (task.get("extra_body") or {}).get("max_tokens")
     if type(cap) is not int or cap < 1:
         raise ValueError("Run hermes proactive setup to configure the DeepSeek output cap")
@@ -308,8 +313,8 @@ def foreground_prompt(ctx, store, engine, run):
             "memory": worker_memory(store),
             "sync_inbox": [_clip(r["summary"], 400) for r in memory_sync.inbox(store)[-3:]],
             "recalled": [_clip(i["text"], 240) for i in store.recall_ideas(time.time())],
-            "interests": _clip(read_digest(store, "interests"), 800),
-            "knowledge": _clip(read_digest(store, "knowledge"), 800),
+            "interests": _clip(read_digest(store, "interests"), DIGEST_PROMPT_BYTES),
+            "knowledge": _clip(read_digest(store, "knowledge"), DIGEST_PROMPT_BYTES),
         }
     prefix = ""
     if store.track_id != "general":
@@ -524,7 +529,7 @@ def _update_interests(store, rows, authority):
     added = {key: line for key, line in updates.items() if key not in kept}
     # Bound the digest between complete evidence records so their citations remain readable.
     lines = []
-    room = 2400
+    room = INTERESTS_STORAGE_CHARS
     for line in (*added.values(), *kept.values()):
         if len(line) <= room:
             lines.append(line)
@@ -540,11 +545,11 @@ def _housekeeping(ctx, store, engine, run, send):
     should_report = "period" in run.reasons
     item_id, note = _long_note(store)
     # Only replace the prefix the reviewer actually saw. Preserve the rest byte-for-byte.
-    room = max(0, min(10000, engine.remaining(run.id) - _REVIEW_OVERHEAD - 1700))
+    room = max(0, min(HOUSEKEEPING_ROOM_MAX, (engine.remaining(run.id) - _REVIEW_OVERHEAD - REVIEW_MAX_TOKENS - 500) * 4 // 5))
     retained, body = _note_parts(note)
-    excerpt = _clip(body, room // 4)
+    excerpt = _clip(body, room // 8)
     waiting = [r for r in memory_sync.inbox(store) if r["status"] == "pending"]
-    pending = _fit_rows(waiting, room // 2)
+    pending = _fit_rows(waiting, room // 4)
     partial_offset = None
     if waiting and not pending and room >= 256:
         # Review oversized drops in order over multiple admissions. Only acknowledge
@@ -570,16 +575,16 @@ def _housekeeping(ctx, store, engine, run, send):
     """, (store.track_id,))}
     stale = [_brief(i) for i in store.status()["responsibilities"]
              if max(i["created_at"], last_contact.get(i["id"], 0)) < cutoff - 14 * 86400]
-    authority = _fit_rows(authority[::-1], room // 6)
+    authority = _fit_rows(authority[::-1], room // 12)
     previous_knowledge = read_digest(store, "knowledge")
     context = {
         "sync_inbox": pending, "user_evidence": authority, "memory_notes": memory.get("MEMORY.md", ""),
-        "previous_interests": _clip(read_digest(store, "interests"), room // 16),
-        "previous_knowledge": _clip(previous_knowledge, 1200),
+        "previous_interests": _clip(read_digest(store, "interests"), min(4800, room // 5)),
+        "previous_knowledge": _clip(previous_knowledge, min(KNOWLEDGE_STORAGE_BYTES, room * 3 // 10)),
         "note_to_compact": excerpt,
         "research": _fit_rows([_clip(store.read_note(i["id"])[-600:], 350)
-                               for i in store.status()["active"]], room // 10),
-        "ideas": _fit_rows([[i["id"], _clip(i["text"], 120), i["created_at"]] for i in ideas], room // 10),
+                               for i in store.status()["active"]], room // 16),
+        "ideas": _fit_rows([[i["id"], _clip(i["text"], 120), i["created_at"]] for i in ideas], room // 16),
     }
     response = _review(ctx, engine, run, context)
     with store.transaction():
@@ -588,7 +593,7 @@ def _housekeeping(ctx, store, engine, run, send):
             raise ValueError("knowledge changed during review; retry housekeeping")
         updated = _update_interests(store, response["interests"], authority + inbox_evidence)
         if response["knowledge"].strip():
-            _write_digest(store, "knowledge", _clip(response["knowledge"], 1200))
+            _write_digest(store, "knowledge", _clip(response["knowledge"], KNOWLEDGE_STORAGE_BYTES))
         if excerpt and response["compact"].strip():
             compact = response["compact"].strip()
             if len(compact) < len(excerpt):

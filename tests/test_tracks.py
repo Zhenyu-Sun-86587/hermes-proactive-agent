@@ -396,3 +396,41 @@ def test_foreground_prompt_isolates_motives_includes_local_time_and_recent_sync(
         item_ctx = json.loads(tracks.foreground_prompt(ctx([]), store, engine, item_run).split("Context records:\n")[1])
         assert [r["id"] for r in item_ctx["responsibilities"]["items"]] == [item]
         assert item_ctx["recent_target_records"][str(item)] == ["- [finding] Shift+Cmd+P opens palette"]
+
+
+def test_expanded_chinese_digest_capacity(tmp_path):
+    """Verify expanded interests.md (6000 chars) and knowledge.md (6000 bytes) survive storage and prompt injection."""
+    with Store(tmp_path / "plugin-data/proactive-agent") as store:
+        # 1) Interests storage accepts > 2400 chars (up to 6000 chars)
+        quotes = [f"科研主题线索{i}" for i in range(40)]
+        rows = [
+            {"category": "stable", "summary": f"长期关注方向编号{i}的深入研究与应用验证说明" * 2, "quote": q, "replaces": ""}
+            for i, q in enumerate(quotes)
+        ]
+        added = tracks._update_interests(store, rows, quotes)
+        saved_interests = tracks.read_digest(store, "interests")
+        assert added > 25 and 2400 < len(saved_interests) <= tracks.INTERESTS_STORAGE_CHARS
+
+        # 2) Knowledge storage & housekeeping review accept > 1200 bytes (up to 6000 bytes)
+        long_knowledge = ("深度复核结论：稀疏注意力与状态空间模型在长上下文推理中的显存界限分析。\n" * 40).strip()
+        assert len(long_knowledge.encode("utf-8")) > 3000
+        engine = Budget(store)
+        engine.limit = 30000
+        reply = {
+            "interests": [], "knowledge": long_knowledge, "compact": "",
+            "discard_ideas": [], "language": "zh",
+        }
+        model = ctx([reply])
+        hk_run = SimpleNamespace(id="wake", track="housekeeping", since=0, reasons=["notes"])
+        tracks.run_track(model, store, engine, hk_run, lambda *a: True)
+        saved_knowledge = tracks.read_digest(store, "knowledge")
+        assert len(saved_knowledge.encode("utf-8")) > 3000
+        assert len(saved_knowledge.encode("utf-8")) <= tracks.KNOWLEDGE_STORAGE_BYTES + 1
+
+        # 3) Foreground prompt injects up to DIGEST_PROMPT_BYTES (3600 bytes) instead of old 800 bytes
+        real_engine = Engine(store, Policy(quiet_start=0, quiet_end=0, refractory_seconds=1), now=time.time() - 10)
+        fg_run = real_engine.tick(force=True)
+        prompt = tracks.foreground_prompt(SimpleNamespace(redact_text=lambda text, force: text), store, real_engine, fg_run)
+        fg_ctx = json.loads(prompt.split("Context records:\n", 1)[1])
+        assert len(fg_ctx["interests"].encode("utf-8")) > 2000
+        assert len(fg_ctx["knowledge"].encode("utf-8")) > 2000
