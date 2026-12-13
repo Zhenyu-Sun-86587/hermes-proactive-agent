@@ -151,7 +151,15 @@ function render(node, path) {
     cursor = 0;
     return render(type(props), path);
   }
-  return { type, props, children: props.children.flat().map((child, i) => render(child, path + '/' + i)) };
+  const flat = props.children.flat();
+  const seenKeys = new Set();
+  for (const child of flat) {
+    if (child && typeof child === 'object' && child.props?.key != null) {
+      assert.ok(!seenKeys.has(child.props.key), 'duplicate sibling React key: ' + child.props.key);
+      seenKeys.add(child.props.key);
+    }
+  }
+  return { type, props, children: flat.map((child, i) => render(child, path + '/' + i)) };
 }
 async function update() {
   do {

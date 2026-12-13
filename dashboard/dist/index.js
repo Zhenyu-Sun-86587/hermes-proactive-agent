@@ -423,6 +423,7 @@
 
   function TrackManager({ tracks, track, trackId, runtime, select, mutate, busy, writing }) {
     const [editor, setEditor] = useState(null);
+    useEffect(() => { setEditor(null); }, [trackId]);
     const paused = track?.paused || runtime?.track_paused;
     const archived = tracks.filter(t => t.deleted_at != null);
     const act = (t, action, message, next) => mutate(trackPath(t) + '/' + action, 'POST', {}, message, next);
@@ -700,12 +701,12 @@
         h('header', { className: 'pa-header' }, h('h1', null, '主动调度'),
           !tracks?.length && h('p', null, '管理后台研究、灵感与待办事项，掌握下一次调度的时机。')),
         tracks?.length > 0 && state.data.setup.initialized && h(TrackManager, {
-          key: trackId, tracks, track, trackId, runtime: data?.runtime, select, mutate, busy, writing }),
+          key: 'track-manager', tracks, track, trackId, runtime: data?.runtime, select, mutate, busy, writing }),
         state.error && h(ReadError, { label: '读取调度状态', error: state.error, retry: refresh }),
         notice && h('div', { className: notice.error ? 'pa-error' : 'pa-notice', role: notice.error ? 'alert' : 'status' }, notice.message),
         !data && !state.error && empty('正在读取调度状态…'),
         ready && h(Navigation, { data, track, workspace, setWorkspace, mutate, busy, refresh }),
-        data && h('fieldset', { key: trackId, className: 'pa-controls', disabled: busy, 'aria-busy': writing },
+        data && h('fieldset', { key: 'panel-' + trackId, className: 'pa-controls', disabled: busy, 'aria-busy': writing },
           ready ? h(View, { data, track, received: state.received, mutate, request, revision }) : h(SetupWizard, { data, mutate, writing }))));
   }
 
