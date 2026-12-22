@@ -429,6 +429,7 @@ def test_expanded_chinese_digest_capacity(tmp_path):
 
         # 3) Foreground prompt injects up to DIGEST_PROMPT_BYTES (3600 bytes) instead of old 800 bytes
         real_engine = Engine(store, Policy(quiet_start=0, quiet_end=0, refractory_seconds=1), now=time.time() - 10)
+        store.db.execute("UPDATE motives SET tonic=80 WHERE track_id='general' AND name='curiosity'")
         fg_run = real_engine.tick(force=True)
         prompt = tracks.foreground_prompt(SimpleNamespace(redact_text=lambda text, force: text), store, real_engine, fg_run)
         fg_ctx = json.loads(prompt.split("Context records:\n", 1)[1])

@@ -184,6 +184,102 @@ def read_digest(store, name):
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
+def _sample_interests(text, byte_limit):
+    """Stratified sampling across stable (40%), recent (40%), and other (20%) interests."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    if len(text.encode("utf-8")) <= byte_limit:
+        return text
+    buckets = {"stable": [], "recent": [], "other": []}
+    for line in lines:
+        if line.startswith("- [stable] "):
+            buckets["stable"].append(line)
+        elif line.startswith("- [recent] "):
+            buckets["recent"].append(line)
+        else:
+            buckets["other"].append(line)
+    quotas = {
+        "stable": int(byte_limit * 0.40),
+        "recent": int(byte_limit * 0.40),
+        "other": byte_limit - int(byte_limit * 0.40) * 2,
+    }
+    picked = {k: [] for k in buckets}
+    used = {k: 0 for k in buckets}
+    leftovers = []
+    for k in ("stable", "recent", "other"):
+        for line in buckets[k]:
+            size = len(line.encode("utf-8")) + 1
+            if used[k] + size <= quotas[k]:
+                picked[k].append(line)
+                used[k] += size
+            else:
+                leftovers.append((k, line, size))
+    remaining = byte_limit - sum(used.values())
+    for k, line, size in leftovers:
+        if size <= remaining:
+            picked[k].append(line)
+            remaining -= size
+    ordered = [*picked["stable"], *picked["recent"], *picked["other"]]
+    return "\n".join(ordered)
+
+
+def _recent_delivered_topics(store, limit=6):
+    """Combine recently delivered foreground topics with recent exploration item titles."""
+    tid = store.track_id
+    topics = []
+    seen = set()
+
+    def add(label):
+        cleaned = _clip(" ".join(str(label).split()), 120).strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            topics.append(cleaned)
+
+    rows = store.db.execute(
+        "SELECT d.run_id, r.targets, r.started FROM deliveries d "
+        "LEFT JOIN runs r ON r.id=d.run_id "
+        "WHERE d.track_id=? AND (r.track='foreground' OR r.track IS NULL) "
+        "ORDER BY d.at DESC LIMIT ?",
+        (tid, limit * 2),
+    ).fetchall()
+    for row in rows:
+        if len(topics) >= limit:
+            break
+        rid = row["run_id"]
+        if rid:
+            f = store.db.execute(
+                "SELECT json_extract(detail,'$.finding') FROM events "
+                "WHERE track_id=? AND kind='foreground_action' AND json_extract(detail,'$.run')=? "
+                "AND json_extract(detail,'$.finding') IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (tid, rid),
+            ).fetchone()
+            if f and f[0]:
+                add(f[0])
+                continue
+            item_ev = store.db.execute(
+                "SELECT json_extract(detail,'$.title') FROM events "
+                "WHERE track_id=? AND kind='item_created' AND at>=? ORDER BY id DESC LIMIT 1",
+                (tid, (row["started"] or 0) - 5),
+            ).fetchone()
+            if item_ev and item_ev[0]:
+                add(item_ev[0])
+                continue
+            if row["targets"]:
+                tlist = json.loads(row["targets"])
+                if tlist:
+                    add(f"delivered:{','.join(tlist)}")
+    for r in store.db.execute(
+        "SELECT title FROM items WHERE track_id=? AND is_user_responsibility=0 "
+        "ORDER BY updated_at DESC, id DESC LIMIT ?",
+        (tid, limit),
+    ):
+        if len(topics) >= limit:
+            break
+        add(r["title"])
+    return topics
+
+
 def _write_digest(store, name, text):
     path = memory_sync.path_for(store, name + ".md")
     memory_sync.write(path, text.strip() + "\n")
@@ -294,18 +390,8 @@ def foreground_prompt(ctx, store, engine, run):
                             else {"count": len(store.status()["responsibilities"]), "items": []})
         track_row = store.track()
         dmode = effective_delivery_mode(store, engine.policy)
-        recent_topics = (
-            []
-            if care_only
-            else [
-                _clip(r["title"], 100)
-                for r in store.db.execute(
-                    "SELECT title FROM items WHERE track_id=? AND is_user_responsibility=0 "
-                    "ORDER BY updated_at DESC, id DESC LIMIT 5",
-                    (store.track_id,),
-                )
-            ]
-        )
+        recent_topics = [] if care_only else _recent_delivered_topics(store, limit=6)
+        recalled_ideas = [] if care_only else [_clip(i["text"], 240) for i in store.recall_ideas(time.time())]
         context = {
             "track": {
                 "id": track_row["id"],
@@ -326,12 +412,17 @@ def foreground_prompt(ctx, store, engine, run):
             "responsibilities": responsibilities,
             "memory": worker_memory(store),
             "sync_inbox": [_clip(r["summary"], 400) for r in memory_sync.inbox(store)[-3:]],
-            "recalled": [_clip(i["text"], 240) for i in store.recall_ideas(time.time())],
-            "interests": _clip(read_digest(store, "interests"), DIGEST_PROMPT_BYTES),
-            "knowledge": _clip(read_digest(store, "knowledge"), DIGEST_PROMPT_BYTES),
+            "recalled": recalled_ideas,
+            "interests": _sample_interests(read_digest(store, "interests"), DIGEST_PROMPT_BYTES),
+            "knowledge": "" if care_only else _clip(read_digest(store, "knowledge"), DIGEST_PROMPT_BYTES),
         }
     prefix = ""
-    if store.track_id != "general":
+    if care_only:
+        prefix = (
+            "This is a CARE (natural daily-life check-in) session — NOT a technical or academic research run. "
+            "Chat warmly and naturally about daily life, rest, recent state, or everyday topics based on local_time, sync_inbox, and USER.md.\n\n"
+        )
+    elif store.track_id != "general":
         parts = [f"Track: {track_row['display_name']} ({track_row['id']})."]
         if track_row["purpose"]:
             parts.append(f"Purpose: {track_row['purpose']}")
@@ -339,6 +430,8 @@ def foreground_prompt(ctx, store, engine, run):
             parts.append(f"Guidance: {track_row['guidance']}")
         if dmode == "silent":
             parts.append("Delivery mode is SILENT: do NOT send messages to the user; save all verified conclusions via append(kind='finding', citations=[...]).")
+        if not run.targets and recalled_ideas:
+            parts.append("No active item target is assigned yet; review the recalled ideas below and explore or promote the most promising lead.")
         prefix = "\n".join(parts) + "\n\n"
     return prefix + FOREGROUND + "\n\nContext records:\n" + _context_json(ctx, context)
 
@@ -434,7 +527,7 @@ def _act(store, engine, command, *, run_id=None):
             kind=kind, run_id=run_id, citations=command.get("citations", ()),
         )
     if action == "idea":
-        return store.add_idea(command["text"], tags=command.get("tags", ()), origin=command.get("origin"))
+        return store.add_idea(command["text"], tags=command.get("tags", ()), origin=command.get("origin"), run_id=run_id)
     if action == "explore":
         return store.find_or_create_exploration(
             command["title"], keywords=command.get("keywords", ()),
@@ -442,7 +535,7 @@ def _act(store, engine, command, *, run_id=None):
             origin=command.get("origin"),
         )
     if action == "close":
-        return store.close_exploration(command["id"], command["goal"])
+        return store.close_exploration(command["id"], command["goal"], run_id=run_id)
     if action == "schedule":
         at = datetime.fromisoformat(command["at"])
         if at.utcoffset() is None:

@@ -518,9 +518,54 @@ def state(store, engine, now=None):
             )
         }
         dmode = effective_delivery_mode(store, engine.policy)
+        # Observability health metrics (7d window)
+        cutoff_7d = now - 7 * 86400
+        fg_runs_7d = store.db.execute(
+            "SELECT id, started, targets FROM runs WHERE track_id=? AND track='foreground' AND started>=? ORDER BY started DESC",
+            (tid, cutoff_7d),
+        ).fetchall()
+        empty_target_runs_7d = sum(1 for r in fg_runs_7d if not json.loads(r["targets"]))
+        no_output_runs_7d = 0
+        for r in fg_runs_7d:
+            has_out = store.db.execute(
+                "SELECT 1 FROM events WHERE track_id=? AND json_extract(detail,'$.run')=? "
+                "AND (kind IN ('delivery.sent','delivery.queued') "
+                "OR (kind='foreground_action' AND json_extract(detail,'$.finding') IS NOT NULL)) LIMIT 1",
+                (tid, r["id"]),
+            ).fetchone()
+            if not has_out:
+                no_output_runs_7d += 1
+        motive_stats = {}
+        origin_ts = store.get("origin") or now
+        for m in MOTIVES:
+            last_t = store.db.execute(
+                "SELECT max(started) FROM runs WHERE track_id=? AND track='foreground' AND targets LIKE ?",
+                (tid, f'%"{m}"%'),
+            ).fetchone()[0]
+            last_d = store.db.execute(
+                "SELECT max(d.at) FROM deliveries d JOIN runs r ON r.id=d.run_id "
+                "WHERE d.track_id=? AND r.targets LIKE ?",
+                (tid, f'%"{m}"%'),
+            ).fetchone()[0]
+            missed = 0
+            for r in fg_runs_7d:
+                if m in json.loads(r["targets"]):
+                    break
+                missed += 1
+            motive_stats[m] = {
+                "last_targeted_at": last_t,
+                "last_delivered_at": last_d,
+                "hours_since_targeted": round(max(0.0, (now - (last_t if last_t is not None else origin_ts)) / 3600), 1),
+                "missed_runs": missed,
+            }
         return {
             "track_id": tid,
             "tracks": list_tracks(store, now),
+            "health": {
+                "motive_stats": motive_stats,
+                "empty_target_runs_7d": empty_target_runs_7d,
+                "no_output_run_ratio_7d": round(no_output_runs_7d / len(fg_runs_7d), 3) if fg_runs_7d else 0.0,
+            },
             "setup": {
                 "initialized": store.get("initialized", False),
                 "worker_profile": store.worker_profile,

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import sqlite3
 import time
 from copy import copy
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import migrations
 
@@ -90,6 +92,30 @@ def _labels(values):
 
 def _anchors(encoded_groups):
     return tuple(frozenset(json.loads(group)) for group in encoded_groups)
+
+
+_ARXIV_RE = re.compile(r"(?:arxiv:|arxiv\.org/(?:abs|html|pdf)/)(\d{4}\.\d{4,5})", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s<>\"'）)】\]，。；;]+", re.IGNORECASE)
+
+
+def _idea_fingerprints(text, origin=None):
+    """Extract normalized text, canonical paper IDs, and non-root URLs for lightweight dedup."""
+    norm = re.sub(r"\s+", " ", text.strip()).casefold()
+    keys = set()
+    for m in _ARXIV_RE.finditer(text):
+        keys.add("arxiv:" + m.group(1).lower())
+    if isinstance(origin, dict):
+        pid = origin.get("paper_id")
+        if isinstance(pid, str) and pid.strip():
+            keys.add("paper:" + pid.strip().casefold())
+    for m in _URL_RE.finditer(text):
+        raw = m.group(0).rstrip(".,;:!?。，；：")
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.rstrip("/")
+        if host and path and path != "/":
+            keys.add(f"url:{host}{path.lower()}")
+    return norm, keys
 
 
 def _item_dict(row):
@@ -179,11 +205,22 @@ class Store:
         rows = self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         return set(names).issubset(row[0] for row in rows)
 
-    def _pulse_motive(self, name, amount):
+    def _pulse_motive(self, name, amount, *, run_id=None, run_cap=None):
         mode = self.get("policy", {}).get("mode", self.scheduler_mode)
-        if mode != "heartbeat" and not self.is_paused():
-            self.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 "
-                            "WHERE track_id=? AND name=?", (amount, self.track_id, name))
+        if mode == "heartbeat" or self.is_paused() or amount <= 0:
+            return
+        effective = float(amount)
+        if run_id and run_cap is not None:
+            key = "run_pulse:" + run_id
+            used = dict(self.get(key) or {})
+            already = float(used.get(name, 0.0))
+            effective = max(0.0, min(effective, float(run_cap) - already))
+            if effective <= 0:
+                return
+            used[name] = already + effective
+            self.set(key, used)
+        self.db.execute("UPDATE motives SET phasic=min(100,phasic+?*backoff),waiting=0 "
+                        "WHERE track_id=? AND name=?", (effective, self.track_id, name))
 
     def __enter__(self):
         return self
@@ -375,7 +412,7 @@ class Store:
     def read_note(self, item_id):
         return self._row(item_id)["note"]
 
-    def close_exploration(self, item_id, goal, *, now=None):
+    def close_exploration(self, item_id, goal, *, now=None, run_id=None):
         if goal not in ("done", "abandoned", "impossible"):
             raise ValueError("invalid exploration outcome")
         now = _time(now)
@@ -387,7 +424,7 @@ class Store:
                             (goal, now, item_id))
             self.item_change(item_id, now)
             if goal == "done":
-                self._pulse_motive("care", 10)
+                self._pulse_motive("care", 4 if run_id else 10, run_id=run_id, run_cap=4.0 if run_id else None)
             self.log("exploration_closed", {"id": item_id, "goal": goal}, now)
 
     def append_note(self, item_id, text, *, now=None, kind=None, run_id=None, citations=()):
@@ -408,9 +445,12 @@ class Store:
                                       'VALUES(?,?,?,?,?,?,?,?)', (self.track_id, item_id, run_id, kind, body,
                                                                   row['origin'], _json(citations), now)).lastrowid
                 self.change('finding', fid, 'upsert', self.findings(1)[0], now)
-            self._pulse_motive("reflection", 8)
-            if "[finding]" in text.lower():
-                self._pulse_motive("care", 10)
+            lower = text.lower()
+            is_negative = kind in ("failed", "excluded") or lower.startswith(("- [failed]", "- [excluded]"))
+            if not is_negative:
+                self._pulse_motive("reflection", 8, run_id=run_id, run_cap=12.0 if run_id else None)
+                if "[finding]" in lower:
+                    self._pulse_motive("care", 4 if run_id else 10, run_id=run_id, run_cap=4.0 if run_id else None)
             self.log("note_appended", {"id": item_id, "characters": len(text), "excerpt": text[:180]}, now)
 
     def replace_note(self, item_id, before, after, *, now=None):
@@ -477,23 +517,35 @@ class Store:
         rows = self.db.execute("SELECT * FROM ideas WHERE track_id=? ORDER BY id", (self.track_id,))
         return [self._idea(r) for r in rows]
 
-    def add_idea(self, text, *, tags=(), now=None, origin=None):
+    def add_idea(self, text, *, tags=(), now=None, origin=None, run_id=None):
         now = _time(now)
         text = text.strip()
         if not text:
             raise ValueError("idea text required")
+        validated_origin = validate_origin(origin)
+        norm, keys = _idea_fingerprints(text, validated_origin)
         with self.transaction():
             existing = self.db.execute("SELECT id FROM ideas WHERE track_id=? AND text=?", (self.track_id, text)).fetchone()
             if existing:
                 return existing[0]
+            # Lightweight approximate dedup by normalized text, paper ID, or canonical URL.
+            for prior in self.ideas():
+                p_norm, p_keys = _idea_fingerprints(prior["text"], prior["origin"])
+                if norm == p_norm or (keys and (keys & p_keys)):
+                    merged_tags = list(dict.fromkeys([*prior["tags"], *[t.strip().casefold() for t in tags if t.strip()]]))
+                    if merged_tags != prior["tags"]:
+                        self.db.execute("UPDATE ideas SET tags=?,updated_at=? WHERE id=?",
+                                        (_json(merged_tags), now, prior["id"]))
+                        self.change("idea", prior["id"], "upsert", self.idea(prior["id"]), now)
+                    return prior["id"]
             limit = self.get('policy').get('idea_limit', IDEA_LIMIT)
             for row in self.db.execute('SELECT id FROM ideas WHERE track_id=? ORDER BY created_at DESC,id DESC LIMIT -1 OFFSET ?',
                                        (self.track_id, limit - 1)).fetchall():
                 self.discard_idea(row[0], now=now)
             cursor = self.db.execute("INSERT INTO ideas(track_id,text,tags,created_at,updated_at,origin) VALUES (?,?,?,?,?,?)",
-                                     (self.track_id, text, _labels(tags), now, now, _origin(origin)))
+                                     (self.track_id, text, _labels(tags), now, now, _origin(validated_origin)))
             self.change('idea', cursor.lastrowid, 'upsert', self.idea(cursor.lastrowid), now)
-            self._pulse_motive("reflection", 8)
+            self._pulse_motive("reflection", 8, run_id=run_id, run_cap=12.0 if run_id else None)
             self.log("idea_added", {"id": cursor.lastrowid, "text": text}, now)
             return cursor.lastrowid
 
@@ -511,7 +563,7 @@ class Store:
                 self.log("idea_removed", {"id": idea_id}, now)
 
     def recall_ideas(self, now):
-        """Prefer related and long-shelved ideas. Give each recall a one-day cooldown."""
+        """Return up to 2 ideas: 1 related slot + 1 exploratory cross-domain slot, with 24h cooldown."""
         with self.transaction():
             active = self.db.execute(
                 "SELECT keywords,tags FROM items WHERE track_id=? AND goal='open' AND attention='active'", (self.track_id,)
@@ -524,10 +576,22 @@ class Store:
                 if last is not None and now - last < DAY:
                     continue
                 age_days = (now - (idea["created_at"] if last is None else last)) / DAY
-                related = set(idea["tags"]) & anchors or any(s in idea["text"].casefold() for s in anchors)
-                score = 2 * bool(related) + min(age_days / 7, 1) + random.random()
-                candidates.append((score, idea))
-            selected = [idea for _, idea in sorted(candidates, key=lambda c: c[0], reverse=True)[:2]]
+                related = bool(set(idea["tags"]) & anchors or any(s in idea["text"].casefold() for s in anchors))
+                rel_score = 2 * related + min(age_days / 7, 1) + random.random()
+                candidates.append((rel_score, age_days, related, idea))
+            if not candidates:
+                return []
+            first_entry = max(candidates, key=lambda c: c[0])
+            selected = [first_entry[3]]
+            remaining = [c for c in candidates if c[3]["id"] != first_entry[3]["id"]]
+            if remaining:
+                first_tags = set(first_entry[3]["tags"])
+                def explore_score(c):
+                    _, age_days, related, idea = c
+                    disjoint = 1.0 if not (set(idea["tags"]) & first_tags) else 0.0
+                    return 2.0 * (not related) + disjoint + min(age_days / 7, 1) + random.random()
+                second_entry = max(remaining, key=explore_score)
+                selected.append(second_entry[3])
             self.db.executemany("UPDATE ideas SET last_recalled=? WHERE id=?",
                                 [(now, idea["id"]) for idea in selected])
             return selected

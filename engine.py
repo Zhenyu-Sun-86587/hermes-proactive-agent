@@ -388,9 +388,12 @@ class Engine:
 
     def _has_work(self, now):
         tid = self.store.track_id
-        if self.db.execute("SELECT 1 FROM items WHERE track_id=? AND goal='open' AND attention!='paused' LIMIT 1", (tid,)).fetchone():
+        if self.db.execute("SELECT 1 FROM items WHERE track_id=? AND goal='open' AND attention='active' LIMIT 1", (tid,)).fetchone():
             return True
-        if self.db.execute("SELECT 1 FROM ideas WHERE track_id=? LIMIT 1", (tid,)).fetchone():
+        if self.db.execute(
+            "SELECT 1 FROM ideas WHERE track_id=? AND (last_recalled IS NULL OR last_recalled<=?) LIMIT 1",
+            (tid, now - DAY),
+        ).fetchone():
             return True
         if self.db.execute("SELECT 1 FROM sync_inbox WHERE track_id=? AND status='pending' LIMIT 1", (tid,)).fetchone():
             return True
@@ -407,6 +410,13 @@ class Engine:
         if self.db.execute("SELECT 1 FROM wake_requests WHERE track_id=? AND expires_at>=?", (tid, now)).fetchone():
             return True
         return False
+
+    def _care_pending_in_outbox(self):
+        return self.db.execute(
+            "SELECT 1 FROM outbox o JOIN runs r ON r.id=o.run_id "
+            "WHERE o.track_id=? AND o.status='pending' AND r.targets LIKE '%\"care\"%' LIMIT 1",
+            (self.store.track_id,),
+        ).fetchone() is not None
 
     def schedule_state(self, now, timers):
         tid = self.store.track_id
@@ -1076,11 +1086,23 @@ class Engine:
                                     label = "no_progress"
                         elif item_row["deadline"] is None and label == "satisfied" and (key in findings or delivered):
                             diminish_backoff = max(0.25, item_row["backoff"] * 0.5)
-                if key != "care" or not sent:
+                if key == "care":
+                    if sent:
+                        pass
+                    elif delivered:
+                        # Queued in outbox but not yet delivered: keep tonic intact until receipt,
+                        # clearing only phasic so failed/expired outbox messages do not falsely satisfy care.
+                        self.db.execute(
+                            "UPDATE motives SET phasic=0 WHERE track_id=? AND name='care'", (tid,)
+                        )
+                    else:
+                        self._discharge(key, label, track_id=tid)
+                else:
                     self._discharge(key, label, track_id=tid)
                 if diminish_backoff is not None:
                     self.db.execute("UPDATE items SET backoff=? WHERE id=?", (diminish_backoff, key))
         self.db.execute("UPDATE runs SET ended=? WHERE id=?", (now, run["id"]))
+        self.db.execute("DELETE FROM state WHERE key=?", ("run_pulse:" + run["id"],))
         ownership.retire(self.store, run["id"])
         tstore.log(
             "run.finished",
@@ -1230,21 +1252,40 @@ class Engine:
                 (tid,),
             )
         }
+        origin = self.store.get("origin") or 0
+        last_targeted = {}
+        for m in MOTIVES:
+            row = self.db.execute(
+                "SELECT max(started) FROM runs WHERE track_id=? AND track='foreground' AND targets LIKE ?",
+                (tid, f'%"{m}"%'),
+            ).fetchone()
+            last_targeted[m] = row[0] if row and row[0] is not None else origin
         quiet = self._quiet(now)
+        care_queued = self._care_pending_in_outbox()
+        max_deadline_score = max(
+            (scores[k] for k in scores if k not in MOTIVES and k not in no_deadline_items),
+            default=-1.0,
+        )
 
         def effective(key):
             total = scores[key]
-            if key == "care" and quiet and total < 100:
+            if key == "care" and (care_queued or (quiet and total < 100)):
                 return -1.0
             if key not in MOTIVES and key not in no_deadline_items:
                 return total
             if total >= 100:
                 return total
+            val = total
             if len(recent) >= 2 and recent[0] == key and recent[1] == key:
-                return total * 0.55
-            if recent and recent[0] == key:
-                return total * 0.70
-            return total
+                val = total * 0.55
+            elif recent and recent[0] == key:
+                val = total * 0.70
+            elif key in MOTIVES:
+                hours_waiting = max(0.0, (now - last_targeted.get(key, origin)) / HOUR)
+                val = total + min(20.0, 0.5 * max(0.0, hours_waiting - 12.0))
+                if total < max_deadline_score:
+                    val = min(val, max_deadline_score - 0.01)
+            return val
 
         return max(scores, key=lambda k: (effective(k), scores[k]))
 
@@ -1336,9 +1377,10 @@ class Engine:
                     fires = tid == "general" or self._has_work(now)
                     pressure_reason = "heartbeat"
                 else:
+                    suppress_care = (self._quiet(now) and scores.get("care", 0) < 100) or self._care_pending_in_outbox()
                     hazard_scores = (
                         [v for k, v in scores.items() if k != "care"]
-                        if self._quiet(now) and scores.get("care", 0) < 100
+                        if suppress_care
                         else scores.values()
                     )
                     probability = hazard(hazard_scores, dt)
@@ -1350,6 +1392,11 @@ class Engine:
                     reasons.append(pressure_reason)
                     if scores:
                         targets.append(self._pick_pressure_target(scores, now))
+                    elif tid != "general" and self.db.execute(
+                        "SELECT 1 FROM ideas WHERE track_id=? AND (last_recalled IS NULL OR last_recalled<=?) LIMIT 1",
+                        (tid, now - DAY),
+                    ).fetchone():
+                        reasons.append("ideas")
             if not reasons:
                 return None
             if not targets and scores:
@@ -1462,9 +1509,10 @@ class Engine:
                 fires = True
                 pressure_reason = "pressure"
             else:
+                suppress_care = (self._quiet(now) and scores.get("care", 0) < 100) or self._care_pending_in_outbox()
                 hazard_scores = (
                     [v for k, v in scores.items() if k != "care"]
-                    if self._quiet(now) and scores.get("care", 0) < 100
+                    if suppress_care
                     else scores.values()
                 )
                 probability = hazard(hazard_scores, dt)
@@ -1476,6 +1524,11 @@ class Engine:
                     pressure_reason = "pressure"
         if fires and pressure_reason:
             reasons.append(pressure_reason)
+            if tid != "general" and not scores and not due and not feeds and not deadlines and self.db.execute(
+                "SELECT 1 FROM ideas WHERE track_id=? AND (last_recalled IS NULL OR last_recalled<=?) LIMIT 1",
+                (tid, now - DAY),
+            ).fetchone():
+                reasons.append("ideas")
 
         if not reasons:
             if self.store.get("foreground_ready_at") is not None:
