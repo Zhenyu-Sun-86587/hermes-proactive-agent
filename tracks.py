@@ -43,6 +43,7 @@ For an anticipation target, use sync_inbox and your own profile memory to prepar
 the user's current work. Research pitfalls or comparisons, write drafts in notes, or message the
 user directly. Keep external research read-only and never take external write actions.
 For a care target, this is a warm, natural daily-life check-in—NOT a tech briefing, RSS digest, or tool shortcut tutorial. Use local_time (weekday and time of day), synced topics, or memories to chat naturally about daily life, recent state, rest, or an approachable everyday topic; only mention recent findings briefly if they fit organically. Do not search RSS or scrape tool docs for a care target, and do not force URLs. Report it if it is useful to the user.
+For general track curiosity, anticipation, or reflection runs, review recent_topics first: if the last 2–3 explorations already focused on the same domain (such as AI agents, LLM benchmarks/training, or academic papers), deliberately pivot to a different interest, everyday/life angle, or non-AI engineering topic rather than repeating the same theme.
 For an open-ended long-term item without a deadline, review recent_target_records first and only report a genuinely fresh, high-value tip—avoid repeating minor variations from the same documentation page.
 On resuming an item, check its recent note records. If the evidence already covers the task,
 call finish with your assessment. If an open autonomous exploration item yields no new actionable
@@ -293,6 +294,18 @@ def foreground_prompt(ctx, store, engine, run):
                             else {"count": len(store.status()["responsibilities"]), "items": []})
         track_row = store.track()
         dmode = effective_delivery_mode(store, engine.policy)
+        recent_topics = (
+            []
+            if care_only
+            else [
+                _clip(r["title"], 100)
+                for r in store.db.execute(
+                    "SELECT title FROM items WHERE track_id=? AND is_user_responsibility=0 "
+                    "ORDER BY updated_at DESC, id DESC LIMIT 5",
+                    (store.track_id,),
+                )
+            ]
+        )
         context = {
             "track": {
                 "id": track_row["id"],
@@ -309,6 +322,7 @@ def foreground_prompt(ctx, store, engine, run):
             "sources": {} if care_only else snapshot["sources"], "paused": snapshot["paused"],
             "active": [] if (care_only or curiosity_only) else [_brief(i) for i in active],
             "recent_target_records": recent,
+            "recent_topics": recent_topics,
             "responsibilities": responsibilities,
             "memory": worker_memory(store),
             "sync_inbox": [_clip(r["summary"], 400) for r in memory_sync.inbox(store)[-3:]],

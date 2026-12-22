@@ -301,7 +301,7 @@ class Engine:
                 )
             else:
                 self.db.execute(
-                    "UPDATE motives SET tonic=tonic*0.65,phasic=phasic*0.5 WHERE track_id=? AND name='care'",
+                    "UPDATE motives SET phasic=phasic*0.75 WHERE track_id=? AND name='care'",
                     (self.store.track_id,),
                 )
             self.record_pressure(now, force=True)

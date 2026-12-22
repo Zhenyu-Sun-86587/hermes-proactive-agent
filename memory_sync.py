@@ -188,7 +188,7 @@ def push_sync(store, engine, summary, topics=None, ideas=None, memory_notes=None
         engine = engine.for_track(scope)
         now = time()
         row.update(id=inbox_id, status="pending", consumed_at=None, created_at=now)
-        chat = scope == "general" and source in ("default", "api", "cli")
+        chat = scope == "general" and source.strip().casefold() in ("default", "main", "main-agent", "main_agent", "api", "cli")
         paused = store.is_paused()
         if chat and active is not None and active > (store.get("last_chat") or 0):
             if not paused:

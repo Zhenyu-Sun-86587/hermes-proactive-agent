@@ -64,8 +64,8 @@ def test_report_watermark_covers_only_logs_read_before_successful_delivery(tmp_p
         store.db.execute("UPDATE outbox SET retry_at=0")
         assert outbox.deliver(store, engine, runner.hermes_command)
         after = tuple(store.db.execute(care).fetchone())
-        assert after[0] == pytest.approx(26.0, abs=0.1)
-        assert after[1] == pytest.approx(5.0, abs=0.1)
+        assert after[0] == pytest.approx(40.0, abs=0.1)
+        assert after[1] == pytest.approx(7.5, abs=0.1)
         assert after[2] == pytest.approx(0.5, abs=0.01)
         assert after[3] == 0
         assert store.get("last_report_at") == 4
@@ -175,11 +175,12 @@ def test_care_delivery_resets_care_while_curiosity_only_attenuates(tmp_path, mon
             outbox.enqueue(store, run_cur.id, "curiosity brief", now=t0 + 2)
         engine.finish(run_cur.id, {"curiosity": "satisfied"}, t0 + 3)
 
-        # Deliver curiosity message: care attenuates (tonic*0.65, phasic*0.5), NOT wiped to 0.
+        # Deliver curiosity message: care tonic is preserved intact (no cross-motive suppression),
+        # only phasic gently attenuates (*0.75).
         engine.db.execute("UPDATE motives SET tonic=40,phasic=10,waiting=0 WHERE name='care'")
         assert outbox.deliver(store, engine, list, now=t0 + 3)
         care_row = store.db.execute("SELECT tonic,phasic,backoff,waiting FROM motives WHERE name='care'").fetchone()
-        assert tuple(care_row) == pytest.approx((26.0, 5.0, 1.0, 0), abs=0.05)
+        assert tuple(care_row) == pytest.approx((40.0, 7.5, 1.0, 0), abs=0.05)
 
         # Now run a care-targeted run and deliver it -> care resets cleanly to 0.
         t_care = t0 + 3 + outbox.MIN_DELIVERY_INTERVAL + 7200
